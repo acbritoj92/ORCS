@@ -1,0 +1,11 @@
+ORCS instalado em modo OBSERVACAO.
+
+O ORCS so ALERTA: ele nao suspende processos nem corta a rede. Isso e de proposito: antes de ligar
+respostas automaticas ele precisa aprender o seu "normal" e voce precisa conferir os alertas.
+
+Proximos passos:
+1. Use o computador normalmente por alguns dias.
+2. Faca o roteiro TESTE_WINDOWS.md (15 minutos) para provar o firewall do Windows de verdade.
+3. Mantenha seus backups em dia.
+
+Para remover: Configuracoes > Aplicativos > ORCS > Desinstalar.

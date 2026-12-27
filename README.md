@@ -1,0 +1,310 @@
+# ORCS
+
+Agente de segurança em Python para computador e notebook (Windows, Linux, macOS).
+Combina regras de comportamento, detecção de anomalias com IA (IsolationForest), monitor de
+ransomware e isolamento de rede, e se atualiza sozinho com um portão de validação.
+
+## Instalação
+
+```
+pip install -r requirements.txt
+```
+
+## Uso
+
+```
+python -m orcs learn --minutes 10         # aprende o "normal" (rode em máquina limpa)
+python -m orcs run                        # monitora continuamente (só alerta)
+python -m orcs run --auto-respond         # + suspende ameaças CRÍTICAS (reversível)
+python -m orcs run --watch ~/Documentos ~/Fotos --auto-respond --auto-isolate
+                                               # + vigia essas pastas contra ransomware
+python -m orcs scan                       # varredura única
+python -m orcs status                     # modelo ativo, alertas e ações recentes
+python -m orcs verdict 3 falso_positivo   # ensina que o alerta 3 era normal
+python -m orcs verdict 5 confirmado       # confirma que o alerta 5 era ataque
+python -m orcs allow nome_do_processo     # ignora um processo
+python -m orcs suspend 5 | resume 5 | kill 5   # age sobre o processo do alerta 5
+python -m orcs update | rollback          # atualização do modelo / voltar ao anterior
+
+python -m orcs isolate --dry-run          # mostra os comandos de firewall, sem executar
+python -m orcs isolate --allow 192.168.0.10 --timeout 600
+python -m orcs isolate --keep-remote-sessions   # não derruba SSH/RDP abertos agora
+python -m orcs isolation-status
+python -m orcs restore-network
+
+python -m orcs service install --dry-run --watch ~/Documentos --auto-respond
+                                               # mostra o arquivo de serviço e os comandos
+sudo python -m orcs service install --watch ~/Documentos --auto-respond
+python -m orcs service status | uninstall [--purge]
+python -m orcs integrity verify           # o código confere com o manifesto assinado?
+python -m orcs audit verify               # a trilha de auditoria foi adulterada?
+python -m orcs audit anchor               # âncora a guardar FORA deste computador
+python -m orcs keys list | export | trust ARQUIVO.pub
+
+python -m orcs dashboard                  # painel no navegador (somente leitura)
+
+sudo python -m orcs run --auto-respond --auto-isolate --net-defense max
+                                               # defesa de rede no modo máximo (veja abaixo)
+python -m orcs block 203.0.113.9 --timeout 600     # bloqueia só esse IP (--dry-run ensaia)
+python -m orcs blocks | unblock [IP...]            # lista / remove bloqueios
+```
+
+Dados ficam em `~/.orcs/` (ou em `$ORCS_HOME`), com permissão 0700.
+Isolar a rede e agir em processos de outros usuários exige administrador/root.
+
+## Monitor de ransomware
+
+Vigia as pastas passadas em `--watch` e combina cinco sinais (nenhum sozinho é confiável):
+
+1. **Arquivos-isca**: dois arquivos que ninguém deve tocar são criados em cada pasta
+   (`AAA_orcs_isca_NAO_APAGAR.docx` e `zzz_...xlsx`, primeiro e último na ordem alfabética).
+   Se um mudar, sumir ou for renomeado, o alerta é crítico na hora.
+2. **Mudança em massa** de arquivos numa janela curta.
+3. **Entropia**: arquivos de texto/dados que viraram dados aleatórios (criptografados).
+   Formatos naturalmente comprimidos (zip, jpg, mp4, docx...) são ignorados.
+4. **Renomeação típica**: `foto.jpg` → `foto.jpg.locked`, extensões conhecidas de ransomware.
+5. **Bilhete de resgate** (`HOW_TO_DECRYPT_FILES.txt` e parecidos).
+
+Só evidência combinada vira incidente crítico. Mudança em massa sozinha (um `git checkout`, uma
+atualização) não dispara nada; um bilhete de resgate sozinho gera apenas aviso.
+
+No incidente crítico, o agente identifica os processos que mais escreveram em disco com arquivos
+abertos (ou diretório de trabalho) dentro das pastas vigiadas e, com `--auto-respond`, os
+**suspende**. Com `--auto-isolate`, também isola a rede (com tempo limite).
+
+## Isolamento de rede
+
+Corta tudo, exceto loopback (127.0.0.0/8, ::1) e os IPs de `--allow`. Impede vazamento de dados
+e comunicação com o atacante. **Não impede** a criptografia local: quem faz isso é a suspensão
+do processo.
+
+Salvaguardas:
+- **Sempre tem prazo** (padrão 15 min; entre 30 s e 24 h). A rede volta sozinha, por duas vias:
+  o loop do agente e um processo `failsafe` separado, que restaura mesmo se o agente morrer.
+- Usa estruturas próprias (tabela nft / cadeias iptables / regras com prefixo), então restaurar
+  remove só o que o ORCS criou, sem tocar nas regras do usuário.
+- Se qualquer passo falhar, tudo é desfeito na hora.
+- IPs liberados são validados; nenhum comando passa por shell.
+- A limpeza prévia nunca reimporta backups antigos de firewall.
+- Avisa quando há sessões SSH/RDP abertas, que seriam derrubadas.
+
+| Sistema | Mecanismo | Situação dos testes |
+|---|---|---|
+| Linux | `nft` (ou `iptables`) | Testado de verdade em namespace de rede descartável, inclusive o disparo automático por um shell reverso real |
+| Windows | `netsh advfirewall` (export/import do backup) | Só comandos gerados (modo simulado) |
+| macOS | `pf` | Só comandos gerados (modo simulado) |
+
+No Windows, restaurar reimporta o backup feito no início: mudanças de firewall feitas durante o
+isolamento são descartadas.
+
+## Defesa contra conexões estranhas
+
+Além das regras por nome de processo, o agente olha o que cada processo FAZ na rede:
+
+| Regra | O que pega |
+|---|---|
+| `shell_com_conexao` | shell, `nc` ou `socat` segurando uma conexão (sinal clássico de shell reverso). Para fora: gravidade 5; só local: 4 |
+| `servico_oculto_escutando` | programa suspeito (shell, executável apagado ou de `/tmp`) aceitando conexões de fora (shell "bind", backdoor) |
+| `exe_apagado_com_rede` | executável removido do disco e ainda na rede (malware sem arquivo) |
+| `varredura_de_portas` / `varredura_de_hosts` | uma máquina sondada em 20+ portas; 20+ máquinas da rede local (ou 40+ da internet, fora 80/443) na mesma porta |
+| `possivel_beacon` | reconexões regulares (5+) para o mesmo IP público: comando e controle |
+| (regras antigas) | shell reverso na linha de comando, portas de backdoor, mineradores, programas de `/tmp` com rede |
+
+Nenhuma regra, sozinha, é prova. Quem decide cortar a rede é a **política de contenção**, que soma
+pontos de regras DIFERENTES sobre o mesmo alvo (um processo ou um IP remoto) numa janela de 2 min:
+gravidade 5 = 100 pontos, 4 = 60, 3 = 30. A mesma regra repetida não soma.
+
+| `--net-defense` | Isola a rede quando... | Suspende (com `--auto-respond`) |
+|---|---|---|
+| `off` | nunca | só gravidade 5 pelas regras antigas |
+| `balanced` (padrão) | >= 90 pontos: um achado crítico, ou gravidade 4 + 3, ou três de gravidade 3 | gravidade 5 |
+| `max` | >= 60 pontos: qualquer achado grave (4), ou dois de gravidade 3 | gravidade 4 ou mais |
+
+Um sinal fraco sozinho (uma porta suspeita, um programa de `/tmp`) nunca isola, nem no `max`.
+Sem `--auto-isolate`, o agente só registra o alerta "isolamento recomendado".
+
+**Resposta graduada (`--net-response`, padrão `graduated`).** Cortar a rede inteira por causa de um
+IP é caro; por isso a primeira resposta é **bloquear só os IPs envolvidos** (regras próprias, com
+prazo de 1 h por padrão, `--block-timeout`): o computador continua na rede e o invasor perde a
+conversa. A rede inteira só é isolada quando:
+- a evidência é forte (>= 150 pontos: ex. shell com conexão **e** `/dev/tcp` na linha de comando);
+- não há IP para bloquear (ex.: um shell "bind" escutando);
+- o mesmo alvo insiste: outro processo fala com um IP já bloqueado, o processo bloqueado aparece com
+  outro IP, ou há mais de 3 IPs distintos em 10 min;
+- não foi possível bloquear (IP protegido, falha do firewall).
+`--net-response isolate` sempre isola tudo (comportamento anterior); `block` nunca isola tudo.
+
+Quando o limite de isolamentos por hora é atingido, a decisão cai para bloqueio de IP (ou só alerta
+se não houver IP), nunca para "nada".
+
+O bloqueio nunca atinge: loopback, multicast, endereços do próprio computador, o roteador padrão, os
+servidores DNS e os IPs de `--isolate-allow`; só endereços individuais (nada de faixas) e no máximo 50
+ao mesmo tempo. O painel mostra os IPs bloqueados na linha "Rede".
+
+Travas, porque isolar a rede também é uma arma contra você (basta provocar o gatilho):
+- **No máximo 3 isolamentos por hora**; depois disso só bloqueia IP ou alerta.
+- Todo isolamento e todo bloqueio têm prazo e restauração automática (veja "Isolamento de rede").
+- A mesma evidência nunca decide duas vezes.
+- Sessões SSH/RDP abertas continuam liberadas, **menos** a do IP envolvido no ataque.
+  `--isolate-allow IP...` mantém outros IPs liberados (ex.: o roteador, o seu celular).
+- Processos na lista `allow` são ignorados por completo.
+
+Limites: o bloqueio de IP impede pacotes novos; uma conexão já aberta só morre por tempo esgotado
+(a suspensão do processo, com `--auto-respond`, cobre esse intervalo). Os bloqueios só expiram enquanto
+o agente roda (ou com `unblock`): se o agente e o supervisor forem parados, ficam até alguém remover.
+No macOS (pf) os bloqueios são anexados ao `/etc/pf.conf` e isolar a rede depois os substitui.
+Tráfego cifrado que imita o normal (um C2 em HTTPS para um site comum, sem periodicidade)
+não é visto por regra nenhuma daqui. Beacon só é percebido se a conexão ficar aberta mais que o
+intervalo do ciclo. Um atacante com `root` desfaz o isolamento. No `max` há risco real de falso
+positivo (ex.: ferramenta de administração que varre a rede local): use `--isolate-timeout` curto
+no início e acompanhe os alertas de fonte `rede` no painel.
+
+## Resposta a incidentes
+
+- O modo automático **só suspende** (reversível) e só para severidade 5.
+- `kill` é sempre manual e pede confirmação.
+- Nunca age sobre processos críticos do sistema, sobre o próprio agente **nem sobre qualquer
+  processo que o iniciou** (terminal, shell, sudo), e confere o nome do processo antes de agir
+  para não atingir outro programa que reaproveitou o mesmo PID.
+- Toda ação fica registrada (`status`) e pode ser desfeita (`resume`, `restore-network`).
+
+## Proteção do próprio agente
+
+Um antivírus precisa resistir ao primeiro movimento de um malware: desligá-lo, trocar seus
+arquivos ou apagar o rastro. Quatro camadas:
+
+1. **Modelos assinados (Ed25519).** O modelo é gravado com `joblib`, que usa `pickle`, e carregar
+   um pickle *executa código*. Antes, quem escrevesse na pasta de modelos executava código dentro
+   do agente (comprovado por um teste que falhava). Agora nenhum byte chega ao `pickle` antes da
+   assinatura ser verificada, sobre os mesmos bytes que serão carregados. O limiar de detecção fica
+   no meta assinado, então editá-lo para "cegar" o detector invalida tudo. Ponteiro apagado ou
+   forjado: volta sozinho para a versão válida mais nova e gera alerta crítico.
+2. **Integridade do código.** Manifesto assinado com o hash de cada arquivo executável. Acusa
+   arquivo modificado, ausente, **inesperado** (um `json.py` plantado sequestraria `import json`) e
+   link simbólico. A árvore instalada precisa ser do root e não gravável por mais ninguém.
+3. **Supervisor.** É ele que roda como serviço. Confere o código antes de iniciar o agente (código
+   adulterado nunca é executado), reinicia o agente se morrer (espera crescente), e o mata e
+   reinicia se parar de dar sinal de vida: inclusive se for **congelado com SIGSTOP**. Executa o
+   agente com `python -I -X pycache_prefix=...`: sem `PYTHONPATH`, sem `LD_PRELOAD`, sem ler
+   `.pyc` de dentro da árvore. Reverifica o código periodicamente: política `stop` (padrão) derruba
+   o agente; `alert` só avisa. Em ambas, código adulterado nunca é reiniciado.
+4. **Auditoria à prova de adulteração.** Alertas, ações, verdictos e eventos do supervisor entram
+   num log em cadeia (HMAC). Editar, apagar do meio, reordenar ou inserir entradas é detectado.
+   Cortar o **final** do arquivo não é detectável sozinho: guarde a `audit anchor` em outro lugar
+   e passe-a a `audit verify --anchor`.
+
+**Serviço:** `service install` copia só o necessário para `/opt/orcs`, ajusta dono e permissões,
+cria a chave local, assina o manifesto, grava o arquivo do serviço e o inicia. Recusa instalar se a
+árvore for gravável por outros. O arquivo do systemd é endurecido (`ProtectSystem=strict`,
+capacidades mínimas, `Restart=always`) e todo valor embutido é validado: um caminho com quebra de
+linha não consegue injetar diretivas.
+
+| Sistema | Serviço | Situação dos testes |
+|---|---|---|
+| Linux | systemd | Arquivo validado com `systemd-analyze verify`; supervisor testado com processos reais |
+| macOS | launchd (plist) | Só sintaxe e conteúdo. **Nunca executado** |
+| Windows | Agendador de Tarefas (XML) + `icacls` | Só sintaxe e conteúdo. **Nunca executado** |
+
+## Painel
+
+`python -m orcs dashboard` imprime um link (`http://127.0.0.1:8765/?token=...`) e abre um painel
+com o veredito do momento, a faixa das últimas 24 horas, a saúde do serviço (agente, código,
+auditoria, modelo de IA, rede, supervisor) e as listas de alertas, ações e auditoria, com filtro
+por gravidade e busca. Atualiza a cada 5 s (dá para pausar).
+
+O painel **só mostra**: não suspende nem encerra nada (isso continua na linha de comando). Ele nunca
+diz "tudo certo" por falta de dados: sinal de vida velho, código adulterado, auditoria quebrada ou
+modelo inválido aparecem como crítico mesmo sem nenhum alerta.
+
+Segurança do painel: escuta só em `127.0.0.1` (não há opção para mudar); token aleatório por
+execução, trocado por cookie `HttpOnly`/`SameSite=Strict`; confere `Host`, `Origin` e
+`Sec-Fetch-Site` (barra DNS rebinding e páginas de outros sites); só `GET`/`HEAD` e duas rotas;
+CSP com nonce por resposta; a página nunca monta HTML a partir de texto (nomes de processo e linhas
+de comando vêm de quem pode ser o atacante, e aparecem como texto puro); o banco abre em modo
+somente leitura e o modelo é só verificado, nunca carregado.
+
+Limites: qualquer programa rodando com o **seu** usuário pode ler o token do terminal ou o cookie do
+navegador. É um painel local, não um serviço de rede: não o exponha por túnel ou proxy.
+
+## Como a auto-atualização funciona
+
+Depois de alertas, o agente tenta retreinar. O modelo novo só é ativado se:
+
+1. Falsos positivos no conjunto de teste normal ≤ 3%.
+2. Continua detectando ≥ 90% dos ataques já confirmados.
+3. Não muda bruscamente o comportamento em relação ao modelo atual.
+
+Alertas nunca viram "normal" automaticamente (evita envenenamento do modelo). Só entram no
+baseline: períodos de aprendizado e falsos positivos marcados por você.
+
+## Limitações (leia antes de confiar)
+
+- **Não substitui backup.** O monitor consulta as pastas a cada ciclo do agente: parte dos
+  arquivos já foi criptografada quando ele detecta. Na demonstração (ciclo de 1 s, 80 arquivos),
+  8 foram afetados antes da suspensão. Ciclos menores e arquivos-isca reduzem isso, mas não zeram.
+- A atribuição do culpado precisa enxergar o processo: sem privilégios, processos de outros
+  usuários ficam invisíveis. Ransomware que injeta código em processos legítimos pode apontar o
+  processo errado ou nenhum.
+- Windows e macOS: isolamento nunca foi executado em máquinas reais, só gerado e testado em
+  modo simulado. Teste com `--dry-run` e com prazo curto antes de ligar `--auto-isolate`.
+- Isolar bloqueia também DNS e atualizações; só o que estiver em `--allow` passa.
+- **Quem já é root/administrador vence tudo isto.** Pode parar o serviço, trocar a chave de
+  confiança e assinar o que quiser. A proteção vale contra processos *sem* privilégio, corrupção
+  acidental e adulteração casual; contra root, o que sobra é o rastro na auditoria (e só se a
+  âncora estiver guardada fora do computador).
+- A primeira linha de código executada é verificada por... nada além das permissões do sistema de
+  arquivos: o manifesto é conferido por código que também está em disco. Por isso a árvore
+  instalada tem de ser do root e não gravável.
+- Um modelo antigo, mas válido, pode ser reposto no lugar de um novo (ataque de *downgrade*): a
+  assinatura prova autenticidade, não atualidade.
+- Reverificação periódica (padrão 30 s): há uma janela entre alterar um arquivo e o supervisor
+  perceber. Na política `stop`, adulterar o código também *desliga* o agente: é o preço de nunca
+  executar código suspeito.
+- Treinado só no seu próprio "normal"; não vem com dados de ataques reais.
+
+## Diagnóstico, notificações e manutenção
+
+- `python -m orcs doctor` — confere Python, dependências, privilégios, firewall, pasta de
+  dados (permissões), chaves, integridade do código, modelo assinado, auditoria, aprendizado e se
+  o agente está vivo. Só lê; cada problema vem com "como resolver". Sai com código 1 se algo falhar.
+- `python -m orcs selftest [--firewall]` — prova que a proteção funciona *nesta* máquina:
+  um processo real com conexão é visto, um shell com conexão é detectado, o monitor de ransomware
+  reage a um arquivo-isca, a contenção decide bloquear o IP, modelo adulterado é recusado e o painel
+  exige token. Com `--firewall`, bloqueia e desbloqueia de verdade um IP de documentação (precisa de root).
+- Notificações na área de trabalho para alertas críticos e rede cortada (limite de 1 por 30 s por
+  assunto e 12 por hora; o excedente vira um aviso de resumo). `notify-test` testa; `run --no-notify` desliga.
+- Coleta de conexões em lote (≈14x mais rápida) com atribuição correta de sockets herdados.
+- Retenção automática: o banco é podado diariamente (90 dias / limites de tamanho; alertas já
+  rotulados só saem pelo limite de tamanho).
+- Instalação: `pip install .` cria o comando `orcs`; `orcs --version`.
+
+## O que ainda falta (honestamente)
+
+- Windows e macOS: isolamento e bloqueio nunca rodaram em máquinas reais.
+- Sem base de ataques reais para treino/validação e sem teste de intrusão independente.
+- Sem feed de reputação de IPs; sem rotação do log de auditoria.
+- Bloqueios por IP só expiram enquanto o agente está rodando.
+- Sem assinatura de código, instalador gráfico nem auto-atualização do próprio software.
+- Tráfego cifrado que imita tráfego normal é invisível; root vence tudo.
+
+## Testes
+
+```
+python tests/run_all.py            # tudo (funciona sem pytest; ~2 min)
+python tests/run_all.py ransom     # só o que casar com o filtro
+```
+
+Inclui um ransomware simulado de verdade (processo que sobrescreve e renomeia arquivos de uma
+pasta temporária) e um cenário real de isolamento dentro de `unshare --net`, onde as regras de
+firewall são aplicadas e somem junto com o namespace. Esse teste é pulado se não houver root,
+`unshare` ou `nft`/`iptables`. Os testes do supervisor usam processos de verdade: matar, travar,
+congelar (SIGSTOP), adulterar o código em execução e envenenar o `PYTHONPATH`.
+
+## Autor
+
+Antonio Carlos de Brito Junior — Guaratinguetá, SP
+LinkedIn: https://www.linkedin.com/in/antonio-carlos-80433b255
+
+## Licença
+
+MIT — veja o arquivo [LICENSE](LICENSE).

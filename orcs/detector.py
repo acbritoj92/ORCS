@@ -1,0 +1,172 @@
+"""Detector de anomalias (IsolationForest) com modelos versionados e ASSINADOS.
+
+Regra de ouro: nenhum byte de modelo chega ao ``joblib``/``pickle`` antes de a assinatura ser
+verificada, e a verificação usa exatamente os bytes que serão carregados. O limiar de detecção
+(``threshold``) mora no arquivo de metadados, que também é assinado: editá-lo para "cegar" o
+detector invalida a assinatura.
+
+Arquivos por versão N:  model_vN.joblib, meta_vN.json, model_vN.sig (a assinatura é gravada por
+último: uma versão sem .sig nunca vale). ``current.json`` é um ponteiro assinado para a versão
+ativa; se ele sumir ou for forjado, o detector volta sozinho para a versão válida mais nova e
+registra um evento de integridade (``integrity_events``) para o agente alertar.
+"""
+from __future__ import annotations
+
+import io
+import json
+import math
+import re
+import time
+from pathlib import Path
+
+import joblib
+import numpy as np
+from sklearn.ensemble import IsolationForest
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+from . import modelstore as ms
+from .signing import (KeyRing, SignatureError, atomic_write, b64d, b64e, model_message,
+                      pointer_message, read_regular_file, sha256_hex)
+
+MAX_MODEL_BYTES = 256 * 1024 * 1024
+
+
+class Detector:
+    def __init__(self, models_dir, keyring: KeyRing | None = None):
+        self.dir = Path(models_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.keys = keyring or KeyRing(self.dir.parent / "keys")
+        self.model = None
+        self.version = 0
+        self.threshold = -0.15  # só vale com modelo carregado; vem do meta assinado
+        self.integrity_events: list[str] = []
+        self._load_current()
+
+    # ---------------------------------------------------------------- caminhos
+    def _path(self, kind: str, version: int) -> Path:
+        return {"model": ms.model_path, "meta": ms.meta_path, "sig": ms.sig_path}[kind](self.dir, version)
+
+    def _versions_on_disk(self) -> list[int]:
+        return ms.versions_on_disk(self.dir)
+
+    def latest_version_on_disk(self) -> int:
+        return ms.latest_version_on_disk(self.dir)
+
+    def drain_events(self) -> list[str]:
+        """Entrega (e esvazia) os eventos de integridade, para o agente alertar."""
+        ev, self.integrity_events = self.integrity_events, []
+        return ev
+
+    # ---------------------------------------------------------------- verificação
+    def _read_verified(self, version: int):
+        """Devolve (modelo, meta, sha256 do meta) SÓ se tudo estiver assinado e íntegro."""
+        model_bytes, meta, meta_sha = ms.verify_bundle(self.dir, self.keys, version, MAX_MODEL_BYTES)
+        # Só agora (assinatura válida) os bytes chegam ao pickle.
+        return joblib.load(io.BytesIO(model_bytes)), meta, meta_sha
+
+    def _read_pointer(self):
+        return ms.read_pointer(self.dir)
+
+    def _load_current(self):
+        self.model, self.version = None, 0
+        versions = self._versions_on_disk()
+        ptr, ptr_version = None, None
+        try:
+            ptr = self._read_pointer()
+            if ptr is None:
+                if versions:
+                    self.integrity_events.append(
+                        "o ponteiro do modelo ativo sumiu; usando a versão válida mais recente")
+            elif isinstance(ptr.get("version"), int) and not isinstance(ptr.get("version"), bool):
+                ptr_version = ptr["version"]
+            else:
+                self.integrity_events.append("ponteiro do modelo sem versão válida")
+        except SignatureError as e:
+            self.integrity_events.append(f"ponteiro do modelo inválido: {e}")
+
+        # 1) o ponteiro assinado escolhe a versão ativa (é assim que um rollback persiste)
+        if ptr_version is not None:
+            try:
+                model, meta, meta_sha = self._read_verified(ptr_version)
+                self.keys.verify(str(ptr["key_id"]), pointer_message(ptr_version, meta_sha),
+                                 b64d(ptr["sig"]))
+                self.model, self.version = model, ptr_version
+                self.threshold = float(meta["threshold"])
+                return
+            except (SignatureError, KeyError, TypeError, ValueError) as e:
+                self.integrity_events.append(f"ponteiro/modelo v{ptr_version} rejeitado: {e}")
+        # 2) sem ponteiro válido: a versão válida mais nova. O limiar vem do meta assinado, então
+        #    um ponteiro forjado jamais consegue mudar o comportamento do detector.
+        order = versions
+        for v in order:
+            try:
+                model, meta, _ = self._read_verified(v)
+            except SignatureError as e:
+                self.integrity_events.append(f"modelo v{v} rejeitado: {e}")
+                continue
+            self.model, self.version, self.threshold = model, v, float(meta["threshold"])
+            return
+        if versions:
+            self.integrity_events.append(
+                "nenhum modelo válido encontrado: a detecção por IA está desligada "
+                "(as regras continuam ativas)")
+
+    # ---------------------------------------------------------------- escrita
+    def register_candidate(self, model, threshold: float, metrics: dict) -> int:
+        """Grava e ASSINA uma nova versão. Ainda não a ativa."""
+        v = self.latest_version_on_disk() + 1
+        buf = io.BytesIO()
+        joblib.dump(model, buf)
+        model_bytes = buf.getvalue()
+        meta = {**metrics, "version": v, "threshold": float(threshold), "ts": time.time()}
+        meta_bytes = json.dumps(meta, indent=2, sort_keys=True).encode("utf-8")
+        kid, sig = self.keys.sign(
+            model_message(v, sha256_hex(model_bytes), sha256_hex(meta_bytes)))
+        atomic_write(self._path("model", v), model_bytes, 0o644)
+        atomic_write(self._path("meta", v), meta_bytes, 0o644)
+        atomic_write(self._path("sig", v),
+                     json.dumps({"version": v, "key_id": kid, "sig": b64e(sig)}).encode(), 0o644)
+        return v
+
+    def activate(self, version: int):
+        """Ativa uma versão (só se ela passar na verificação). Levanta SignatureError."""
+        model, meta, meta_sha = self._read_verified(version)
+        kid, sig = self.keys.sign(pointer_message(version, meta_sha))
+        atomic_write(self.dir / "current.json",
+                     json.dumps({"version": version, "key_id": kid, "sig": b64e(sig)}).encode(),
+                     0o644)
+        self.model, self.version, self.threshold = model, version, float(meta["threshold"])
+
+    def rollback(self) -> bool:
+        """Volta para a versão VÁLIDA anterior (versões adulteradas são puladas)."""
+        for v in self._versions_on_disk():
+            if v < self.version:
+                try:
+                    self.activate(v)
+                    return True
+                except SignatureError as e:
+                    self.integrity_events.append(f"modelo v{v} rejeitado no rollback: {e}")
+        return False
+
+    # ---------------------------------------------------------------- treino e inferência
+    @staticmethod
+    def build(X: np.ndarray, contamination: float = 0.01) -> tuple:
+        model = make_pipeline(
+            StandardScaler(),
+            IsolationForest(n_estimators=200, contamination=contamination,
+                            random_state=42, n_jobs=-1),
+        )
+        model.fit(X)
+        scores = model.decision_function(X)
+        # limiar: percentil baixo do comportamento normal conhecido
+        threshold = float(np.percentile(scores, 1.0))
+        return model, threshold
+
+    def score(self, X: np.ndarray) -> np.ndarray:
+        if self.model is None or len(X) == 0:
+            return np.zeros(len(X))
+        return self.model.decision_function(X)
+
+    def is_anomaly(self, X: np.ndarray) -> np.ndarray:
+        return self.score(X) < self.threshold

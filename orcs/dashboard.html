@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Painel do ORCS</title>
+<style nonce="{{NONCE}}">
+:root {
+  --bg: #F3F6F5; --ink: #17232B; --muted: #55656D; --rule: #D3DCDA; --wash: #E6EDEB;
+  --info: #2F6FA3; --susp: #B58000; --crit: #A3162A; --focus: #2F6FA3;
+  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #14191C; --ink: #E6EDF0; --muted: #9AA9B0; --rule: #2A343A; --wash: #1D262B;
+          --info: #4A89C4; --susp: #B88610; --crit: #E0505F; --focus: #7DB3E6; }
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 var(--sans); }
+main { max-width: 60rem; margin: 0 auto; padding: 20px 16px 56px; }
+a, button, input, select { font: inherit; color: inherit; }
+button, select, input { min-height: 40px; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; border-radius: 3px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+header.top { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+             flex-wrap: wrap; padding-bottom: 12px; border-bottom: 1px solid var(--rule); }
+header.top h1 { margin: 0; font: 600 1rem var(--sans); letter-spacing: .01em; }
+.meta { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: .875rem; }
+.btn { border: 1px solid var(--rule); background: transparent; border-radius: 6px; padding: 4px 12px; cursor: pointer; }
+.btn:hover { background: var(--wash); }
+.btn[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+
+.verdict { padding: 40px 0 24px; }
+.verdict h2 { margin: 0; font: 400 clamp(2rem, 6.2vw, 3.6rem)/1.08 var(--serif); letter-spacing: -.01em; max-width: 18ch; }
+.verdict ul { list-style: none; margin: 18px 0 0; padding: 0; max-width: 46rem; }
+.verdict li { display: flex; gap: 10px; padding: 4px 0; align-items: baseline; }
+.verdict p { margin: 14px 0 0; color: var(--muted); }
+
+section { padding: 28px 0 8px; }
+h3 { margin: 0 0 4px; font: 600 1.0625rem var(--sans); }
+.sub { margin: 0 0 14px; color: var(--muted); font-size: .9375rem; }
+
+/* faixa das últimas 24 horas */
+.strip svg { display: block; width: 100%; height: auto; overflow: visible; }
+.strip .base { fill: var(--rule); }
+.strip .bar { cursor: default; }
+.strip .hit { fill: transparent; }
+.strip .hit:hover, .strip .hit:focus-visible { fill: var(--wash); }
+.s-info { fill: var(--info); } .s-susp { fill: var(--susp); } .s-crit { fill: var(--crit); }
+.m-tri { fill: var(--ink); } .m-dia { fill: var(--crit); }
+.axis { display: flex; justify-content: space-between; color: var(--muted); font-size: .8125rem; margin-top: 4px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 12px 0 0; padding: 0; list-style: none; font-size: .875rem; }
+.legend li { display: flex; align-items: center; gap: 6px; }
+.legend svg { width: 12px; height: 12px; }
+
+/* tabela de verificações */
+.ledger { border-top: 1px solid var(--ink); }
+.row { display: grid; grid-template-columns: 9.5rem 7.5rem 1fr; gap: 4px 16px; padding: 12px 0;
+       border-bottom: 1px solid var(--rule); align-items: baseline; }
+.row .name { font-weight: 600; }
+.lvl { display: inline-flex; gap: 8px; align-items: center; }
+.lvl svg, .verdict li svg, .sev svg { width: 14px; height: 14px; flex: none; transform: translateY(2px); }
+.i-ok { fill: none; stroke: var(--muted); stroke-width: 2; }
+.i-info { fill: var(--info); } .i-susp { fill: var(--susp); } .i-crit { fill: var(--crit); }
+.row .txt { overflow-wrap: anywhere; }
+
+/* abas e listas */
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--rule); margin-bottom: 12px; }
+.tab { border: 0; background: none; padding: 8px 14px; cursor: pointer; border-bottom: 3px solid transparent;
+       margin-bottom: -1px; color: var(--muted); }
+.tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--ink); font-weight: 600; }
+.tools { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.tools select, .tools input { border: 1px solid var(--rule); background: transparent; border-radius: 6px; padding: 4px 10px; }
+.tools input { flex: 1 1 14rem; min-width: 0; }
+.list { border-top: 1px solid var(--ink); }
+.item { display: grid; grid-template-columns: 8.5rem 7.5rem minmax(0, 1fr); gap: 2px 16px; padding: 12px 0;
+        border-bottom: 1px solid var(--rule); align-items: baseline; }
+.item .time { color: var(--muted); font-size: .875rem; font-variant-numeric: tabular-nums; }
+.item .what { min-width: 0; }
+.item .proc { font-family: var(--mono); font-size: .9375rem; overflow-wrap: anywhere; font-weight: 600; }
+.item .detail { color: var(--muted); font-size: .9375rem; overflow-wrap: anywhere; }
+.item .tag { font-size: .8125rem; color: var(--muted); }
+.item.fresh { animation: fresh 2.4s ease-out; }
+@keyframes fresh { from { background: var(--wash); } to { background: transparent; } }
+.empty { padding: 22px 0; color: var(--muted); border-bottom: 1px solid var(--rule); }
+.sev { display: inline-flex; gap: 8px; align-items: center; }
+
+footer { margin-top: 36px; padding-top: 14px; border-top: 1px solid var(--rule); color: var(--muted); font-size: .875rem; }
+footer p { margin: 0 0 8px; max-width: 46rem; }
+code { font-family: var(--mono); font-size: .875rem; overflow-wrap: anywhere; }
+
+.tip { position: fixed; z-index: 5; pointer-events: none; background: var(--ink); color: var(--bg);
+       padding: 8px 10px; border-radius: 6px; font-size: .8125rem; line-height: 1.4; max-width: 16rem; }
+.tip[hidden] { display: none; }
+
+@media (max-width: 40rem) {
+  .row, .item { grid-template-columns: 1fr; }
+  .verdict { padding-top: 28px; }
+}
+@media (prefers-reduced-motion: reduce) { .item.fresh { animation: none; } }
+</style>
+</head>
+<body>
+<main>
+  <header class="top">
+    <h1>ORCS</h1>
+    <div class="meta">
+      <span id="updated" role="status">Carregando…</span>
+      <button id="pause" class="btn" type="button" aria-pressed="false">Pausar</button>
+    </div>
+  </header>
+
+  <div class="verdict" aria-live="polite">
+    <h2 id="headline">Carregando…</h2>
+    <ul id="reasons"></ul>
+    <p id="summary"></p>
+  </div>
+
+  <section class="strip" aria-labelledby="t-strip">
+    <h3 id="t-strip">Últimas 24 horas</h3>
+    <p class="sub">Alertas por hora. Os detalhes estão na aba Alertas.</p>
+    <svg id="strip" viewBox="0 0 480 66" role="img" aria-label="Alertas por hora nas últimas 24 horas"></svg>
+    <div class="axis"><span>24 h atrás</span><span>12 h atrás</span><span>agora</span></div>
+    <ul class="legend" id="legend"></ul>
+  </section>
+
+  <section aria-labelledby="t-checks">
+    <h3 id="t-checks">Saúde do serviço</h3>
+    <p class="sub">O que o ORCS confere sozinho a cada poucos segundos.</p>
+    <div class="ledger" id="checks"></div>
+  </section>
+
+  <section aria-labelledby="t-log">
+    <h3 id="t-log">Registros</h3>
+    <div class="tabs" role="tablist" aria-label="Registros">
+      <button class="tab" role="tab" id="tab-alerts" aria-controls="panel" aria-selected="true" data-tab="alerts" type="button">Alertas</button>
+      <button class="tab" role="tab" id="tab-actions" aria-controls="panel" aria-selected="false" data-tab="actions" type="button">Ações</button>
+      <button class="tab" role="tab" id="tab-audit" aria-controls="panel" aria-selected="false" data-tab="audit" type="button">Auditoria</button>
+    </div>
+    <div class="tools" id="tools">
+      <label class="sr" for="sev">Gravidade</label>
+      <select id="sev">
+        <option value="all">Todas as gravidades</option>
+        <option value="crit">Crítico</option>
+        <option value="susp">Suspeito</option>
+        <option value="info">Informativo</option>
+      </select>
+      <label class="sr" for="q">Buscar</label>
+      <input id="q" type="search" placeholder="Buscar por processo ou detalhe" autocomplete="off">
+    </div>
+    <div id="panel" role="tabpanel" tabindex="0"></div>
+  </section>
+
+  <footer>
+    <p>Este painel só mostra. Para suspender, retomar ou encerrar um processo, use a linha de comando:
+       <code>python -m orcs suspend ID</code>, <code>resume ID</code>, <code>kill ID</code>.</p>
+    <p id="anchor"></p>
+  </footer>
+</main>
+<div class="tip" id="tip" hidden></div>
+
+<script nonce="{{NONCE}}">
+"use strict";
+(function () {
+  var SVG = "http://www.w3.org/2000/svg";
+  var REFRESH_MS = 5000;
+  var LEVEL = { ok: "Em ordem", warn: "Atenção", crit: "Crítico" };
+  var CLS = { info: "Informativo", susp: "Suspeito", crit: "Crítico" };
+  var ui = { tab: "alerts", sev: "all", q: "", paused: false, limit: 30 };
+  var data = null, seen = null, timer = null, failures = 0;
+
+  function $(id) { return document.getElementById(id); }
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = text;
+    return n;
+  }
+  function sv(tag, attrs) {
+    var n = document.createElementNS(SVG, tag);
+    for (var k in attrs) n.setAttribute(k, attrs[k]);
+    return n;
+  }
+  function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
+
+  // Formas distintas por nível, para nunca depender só da cor.
+  function icon(kind) {
+    var s = sv("svg", { viewBox: "0 0 14 14", "aria-hidden": "true", focusable: "false" });
+    if (kind === "ok") {
+      s.appendChild(sv("path", { d: "M2.5 7.5l3 3 6-7", "class": "i-ok" }));
+    } else if (kind === "info") {
+      s.appendChild(sv("circle", { cx: 7, cy: 7, r: 5.5, "class": "i-info" }));
+    } else if (kind === "susp" || kind === "warn") {
+      s.appendChild(sv("path", { d: "M7 1.5L13 12.5H1z", "class": "i-susp" }));
+    } else {
+      s.appendChild(sv("path", { d: "M7 0.8L13.2 7 7 13.2 0.8 7z", "class": "i-crit" }));
+    }
+    return s;
+  }
+  function levelNode(level) {
+    var w = el("span", "lvl");
+    w.appendChild(icon(level === "ok" ? "ok" : level));
+    w.appendChild(el("span", null, LEVEL[level] || level));
+    return w;
+  }
+  function sevNode(cls) {
+    var w = el("span", "sev");
+    w.appendChild(icon(cls));
+    w.appendChild(el("span", null, CLS[cls] || cls));
+    return w;
+  }
+
+  var tf = new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  var hf = new Intl.DateTimeFormat("pt-BR", { weekday: "short", hour: "2-digit", minute: "2-digit" });
+  function when(ts) { return tf.format(new Date(ts * 1000)); }
+
+  // ---------------------------------------------------------------- veredito e verificações
+  function renderVerdict(d) {
+    $("headline").textContent = d.health.headline;
+    var ul = $("reasons"); clear(ul);
+    d.health.reasons.forEach(function (r) {
+      var li = el("li");
+      li.appendChild(icon(r.level));
+      li.appendChild(el("span", null, r.text));
+      ul.appendChild(li);
+    });
+    var c = d.counts, parts = [];
+    parts.push(c.alerts_24h === 0 ? "Nenhum alerta nas últimas 24 horas." :
+      c.alerts_24h + (c.alerts_24h === 1 ? " alerta" : " alertas") + " nas últimas 24 horas" +
+      (c.crit_24h ? ", " + c.crit_24h + " crítico" + (c.crit_24h === 1 ? "" : "s") : "") + ".");
+    if (c.pending_crit) parts.push(c.pending_crit + " crítico(s) ainda sem veredito seu.");
+    $("summary").textContent = parts.join(" ");
+  }
+
+  function renderChecks(d) {
+    var box = $("checks"); clear(box);
+    d.checks.forEach(function (c) {
+      var r = el("div", "row");
+      r.appendChild(el("span", "name", c.label));
+      r.appendChild(levelNode(c.level));
+      r.appendChild(el("span", "txt", c.text));
+      box.appendChild(r);
+    });
+  }
+
+  // ---------------------------------------------------------------- faixa de 24 horas
+  var BAR = 18, GAP = 2, TOP = 4, H = 44;
+  function renderStrip(d) {
+    var s = $("strip"); clear(s);
+    var tl = d.timeline, max = 1;
+    tl.forEach(function (b) { max = Math.max(max, b.info + b.susp + b.crit); });
+    var summary = [];
+    tl.forEach(function (b, i) {
+      var x = i * (BAR + GAP), n = b.info + b.susp + b.crit, y = TOP + H;
+      var g = sv("g", { "class": "bar", tabindex: "0" });
+      var label = hf.format(new Date(b.start * 1000)) + ": " + n + (n === 1 ? " alerta" : " alertas") +
+        (b.crit ? " (" + b.crit + " crítico)" : "") +
+        (b.restarts ? "; " + b.restarts + " reinício(s) do agente" : "") +
+        (b.tamper ? "; adulteração detectada" : "");
+      g.setAttribute("aria-label", label);
+      g.appendChild(sv("rect", { x: x - 1, y: 0, width: BAR + GAP, height: 66, "class": "hit" }));
+      if (n === 0) {
+        g.appendChild(sv("rect", { x: x, y: y - 2, width: BAR, height: 2, "class": "base" }));
+      } else {
+        var total = Math.max(8, Math.round(H * Math.sqrt(n / max)));
+        var order = [["info", b.info], ["susp", b.susp], ["crit", b.crit]], used = 0;
+        order.forEach(function (o) {
+          if (!o[1]) return;
+          var h = Math.max(3, Math.round(total * o[1] / n));
+          var top = y - used - h;
+          g.appendChild(sv("rect", { x: x, y: top, width: BAR, height: h, rx: 3, "class": "s-" + o[0] }));
+          used += h + GAP;
+        });
+      }
+      var cx = x + BAR / 2;
+      if (b.restarts) g.appendChild(sv("path", { d: "M" + cx + " 55l5 8h-10z", "class": "m-tri" }));
+      if (b.tamper) g.appendChild(sv("path", { d: "M" + (cx + (b.restarts ? 9 : 0)) + " 54l5 5-5 5-5-5z", "class": "m-dia" }));
+      g.addEventListener("mouseenter", function (ev) { showTip(ev, label); });
+      g.addEventListener("mousemove", function (ev) { showTip(ev, label); });
+      g.addEventListener("mouseleave", hideTip);
+      g.addEventListener("focus", function () { var r = g.getBoundingClientRect(); showTip({ clientX: r.left, clientY: r.top }, label); });
+      g.addEventListener("blur", hideTip);
+      s.appendChild(g);
+    });
+    var lg = $("legend"); clear(lg);
+    [["info", "Informativo"], ["susp", "Suspeito"], ["crit", "Crítico"]].forEach(function (k) {
+      var li = el("li"); li.appendChild(icon(k[0])); li.appendChild(el("span", null, k[1])); lg.appendChild(li);
+    });
+    var t = el("li"), ts = sv("svg", { viewBox: "0 0 14 14", "aria-hidden": "true" });
+    ts.appendChild(sv("path", { d: "M7 2l5 10H2z", "class": "m-tri" })); t.appendChild(ts);
+    t.appendChild(el("span", null, "Reinício do agente")); lg.appendChild(t);
+    var m = el("li"), ms = sv("svg", { viewBox: "0 0 14 14", "aria-hidden": "true" });
+    ms.appendChild(sv("path", { d: "M7 1l6 6-6 6-6-6z", "class": "m-dia" })); m.appendChild(ms);
+    m.appendChild(el("span", null, "Adulteração do código")); lg.appendChild(m);
+  }
+
+  var tip = $("tip");
+  function showTip(ev, text) {
+    tip.textContent = text; tip.hidden = false;
+    var w = tip.offsetWidth, x = Math.min(ev.clientX + 12, window.innerWidth - w - 8);
+    tip.style.left = Math.max(8, x) + "px";
+    tip.style.top = Math.max(8, ev.clientY - tip.offsetHeight - 12) + "px";
+  }
+  function hideTip() { tip.hidden = true; }
+
+  // ---------------------------------------------------------------- listas
+  function matches(text) { return !ui.q || text.toLowerCase().indexOf(ui.q.toLowerCase()) !== -1; }
+
+  function itemRow(timeTxt, left, mid, procTxt, detailTxt, tagTxt, fresh) {
+    var r = el("div", "item" + (fresh ? " fresh" : ""));
+    r.appendChild(el("span", "time", timeTxt));
+    r.appendChild(left);
+    var w = el("div", "what");
+    if (procTxt) w.appendChild(el("div", "proc", procTxt));
+    if (detailTxt) w.appendChild(el("div", "detail", detailTxt));
+    if (tagTxt) w.appendChild(el("div", "tag", tagTxt));
+    r.appendChild(w);
+    return r;
+  }
+
+  function renderPanel() {
+    var box = $("panel"); clear(box);
+    $("tools").hidden = ui.tab === "audit";
+    $("sev").hidden = ui.tab !== "alerts";
+    $("sev").parentNode.querySelector("label[for=sev]").hidden = ui.tab !== "alerts";
+    if (!data) return;
+    var list = el("div", "list"), shown = 0, hidden = 0;
+    function room() { if (shown >= ui.limit) { hidden++; return false; } return true; }
+    if (ui.tab === "alerts") {
+      data.alerts.forEach(function (a) {
+        if (ui.sev !== "all" && a.cls !== ui.sev) return;
+        if (!matches(a.process + " " + a.detail + " " + a.rule)) return;
+        if (!room()) return;
+        var tag = a.rule + " · " + a.source + " · pid " + a.pid + (a.verdict && a.verdict !== "pendente" ? " · " + a.verdict : "");
+        list.appendChild(itemRow(when(a.ts), sevNode(a.cls), null, a.process, a.detail, "#" + a.id + " " + tag,
+          seen && !seen.alerts[a.id]));
+        shown++;
+      });
+    } else if (ui.tab === "actions") {
+      data.actions.forEach(function (a) {
+        if (!matches(a.process + " " + a.message + " " + a.action)) return;
+        if (!room()) return;
+        var left = el("span", "sev"); left.appendChild(icon(a.ok ? "ok" : "susp"));
+        left.appendChild(el("span", null, a.action + (a.ok ? "" : " (falhou)")));
+        list.appendChild(itemRow(when(a.ts), left, null, a.process, a.message,
+          "#" + a.id + " · pid " + a.pid + (a.alert_id ? " · alerta #" + a.alert_id : ""), seen && !seen.actions[a.id]));
+        shown++;
+      });
+    } else {
+      data.audit.entries.forEach(function (e) {
+        if (!room()) return;
+        var left = el("span", "sev"); left.appendChild(icon(e.supervisor ? "info" : "ok"));
+        left.appendChild(el("span", null, e.event));
+        list.appendChild(itemRow(when(e.ts), left, null, null, e.data, "registro " + e.i, false));
+        shown++;
+      });
+    }
+    if (!shown) {
+      var msgs = { alerts: "Nenhum alerta com esses filtros.", actions: "Nenhuma ação registrada.", audit: "A auditoria ainda não tem registros." };
+      box.appendChild(el("div", "empty", msgs[ui.tab]));
+    } else box.appendChild(list);
+    if (hidden) {
+      var more = el("button", "btn", "Mostrar mais (" + hidden + ")");
+      more.type = "button";
+      more.addEventListener("click", function () { ui.limit += 50; renderPanel(); });
+      box.appendChild(more);
+    }
+    var t = $("panel"); t.setAttribute("aria-labelledby", "tab-" + ui.tab);
+  }
+
+  function renderFooter(d) {
+    var a = d.audit, p = $("anchor");
+    p.textContent = a.anchor ? "Âncora da auditoria: " + a.anchor + " (guarde fora deste computador)." : "";
+  }
+
+  // ---------------------------------------------------------------- ciclo
+  function remember(d) {
+    var s = { alerts: {}, actions: {} };
+    d.alerts.forEach(function (a) { s.alerts[a.id] = 1; });
+    d.actions.forEach(function (a) { s.actions[a.id] = 1; });
+    return s;
+  }
+  function render(d) {
+    var prev = data; data = d;
+    renderVerdict(d); renderChecks(d); renderStrip(d); renderPanel(); renderFooter(d);
+    seen = remember(d);
+    $("updated").textContent = "Atualizado às " + new Intl.DateTimeFormat("pt-BR", { timeStyle: "medium" }).format(new Date(d.now * 1000));
+  }
+  function load() {
+    fetch("/api/state", { credentials: "same-origin", cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error(String(r.status));
+      return r.json();
+    }).then(function (d) { failures = 0; render(d); }).catch(function () {
+      failures++;
+      $("updated").textContent = failures > 1 ? "Sem conexão com o painel. Tentando de novo…" : "Falha ao atualizar. Tentando de novo…";
+    });
+  }
+  function schedule() {
+    clearInterval(timer);
+    if (!ui.paused) timer = setInterval(load, REFRESH_MS);
+  }
+
+  $("pause").addEventListener("click", function () {
+    ui.paused = !ui.paused;
+    this.setAttribute("aria-pressed", String(ui.paused));
+    this.textContent = ui.paused ? "Retomar" : "Pausar";
+    schedule(); if (!ui.paused) load();
+  });
+  Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (t) {
+    t.addEventListener("click", function () {
+      ui.tab = t.getAttribute("data-tab"); ui.limit = 30;
+      Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (o) {
+        o.setAttribute("aria-selected", String(o === t));
+      });
+      renderPanel();
+    });
+  });
+  $("sev").addEventListener("change", function () { ui.sev = this.value; ui.limit = 30; renderPanel(); });
+  $("q").addEventListener("input", function () { ui.q = this.value; ui.limit = 30; renderPanel(); });
+
+  load(); schedule();
+  window.__orcs = { reload: load };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orcs"
+dynamic = ["version"]
+description = "Agente de segurança com IA para computador e notebook"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["psutil>=5.9", "scikit-learn>=1.3", "numpy>=1.24", "joblib>=1.3", "cryptography>=41"]
+
+[project.scripts]
+orcs = "orcs.__main__:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "orcs.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["orcs*"]
+
+[tool.setuptools.package-data]
+orcs = ["dashboard.html"]
