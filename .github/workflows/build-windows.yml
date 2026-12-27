@@ -1,0 +1,78 @@
+name: Gerar instalador do Windows
+
+on:
+  workflow_dispatch:        # botão "Run workflow" na aba Actions
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows-installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Python embutido + bibliotecas
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = (python -c "import sys;print('%d.%d.%d' % sys.version_info[:3])")
+          $mm = (python -c "import sys;print('%d%d' % sys.version_info[:2])")
+          New-Item -ItemType Directory -Force build\ORCS | Out-Null
+          Invoke-WebRequest "https://www.python.org/ftp/python/$v/python-$v-embed-amd64.zip" -OutFile embed.zip
+          Expand-Archive embed.zip -DestinationPath build\ORCS\python -Force
+          # caminhos do Python embutido (modo isolado: ignora variáveis de ambiente)
+          $pth = "python$mm.zip`r`n.`r`nLib\site-packages`r`n`r`nimport site`r`n"
+          Set-Content -Path "build\ORCS\python\python$mm._pth" -Value $pth -Encoding ascii
+          python -m pip install --disable-pip-version-check --no-warn-script-location `
+            --target build\ORCS\python\Lib\site-packages -r requirements.txt
+          New-Item -ItemType Directory -Force build\ORCS\src | Out-Null
+          Copy-Item orcs build\ORCS\src\orcs -Recurse
+          Copy-Item launcher.py build\ORCS\src\
+          Get-ChildItem build\ORCS -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
+
+      - name: Conferir que o pacote embutido funciona (sem Python instalado)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & build\ORCS\python\python.exe -I -c "import psutil, sklearn, numpy, joblib, cryptography; print('bibliotecas ok')"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & build\ORCS\python\python.exe -I build\ORCS\src\launcher.py --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & build\ORCS\python\python.exe -I build\ORCS\src\launcher.py doctor --home "$env:RUNNER_TEMP\orcs-home"
+          exit 0   # o doctor pode avisar numa máquina nova; só precisa executar
+
+      - name: Compilar o instalador (Inno Setup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
+          & $iscc installer\orcs.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ORCS-Setup
+          path: |
+            dist/ORCS-Setup.exe
+          if-no-files-found: error
+
+      - name: Publicar a versão de teste (página de download com explicação)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "teste-$env:GITHUB_RUN_NUMBER"
+          gh release create $tag dist/ORCS-Setup.exe `
+            --title "ORCS - versão de teste $env:GITHUB_RUN_NUMBER" `
+            --notes "Instalador do ORCS para Windows." --latest
+          if ($LASTEXITCODE -ne 0) { exit 1 }
