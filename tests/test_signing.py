@@ -82,7 +82,7 @@ def _grow(s, det, target, max_tries=12):
     while det.version < target and seed < 100 + max_tries:
         for r in _normal_rows(seed=seed):
             s.add_baseline("n", r)
-        try_update(s, det)
+        try_update(s, det, shadow_s=0)  # quarentena do lote 2 fora do caminho deste teste
         seed += 1
     assert det.version >= target, "o atualizador não aprovou nenhum candidato"
 

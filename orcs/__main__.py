@@ -315,7 +315,7 @@ def main():
     v.add_argument("id", type=int)
     v.add_argument("veredito", choices=["falso_positivo", "confirmado"])
 
-    a = sub.add_parser("allow", help="ignora um processo pelo nome")
+    a = sub.add_parser("allow", help="ignora um processo (nome, path:/caminho/abs ou sha256:<hex>)")
     a.add_argument("name")
 
     args = ap.parse_args()
@@ -414,11 +414,19 @@ def main():
         for row in ag.store.recent_actions():
             print(row)
     elif args.cmd == "verdict":
-        ag.store.set_verdict(args.id, args.veredito)
-        print("registrado")
+        try:
+            changed = ag.store.set_verdict(args.id, args.veredito)
+        except (ValueError, LookupError) as e:
+            print(f"erro: {e}")
+            return
+        print("registrado" if changed else "já estava registrado (nada duplicado)")
     elif args.cmd == "allow":
-        ag.store.allow(args.name)
-        print("ok")
+        try:
+            entry = ag.store.allow(args.name)
+        except ValueError as e:
+            print(f"erro: {e}")
+            return
+        print(f"ok: {entry}")
 
 
 if __name__ == "__main__":

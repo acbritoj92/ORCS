@@ -60,7 +60,8 @@ def test_actions_and_baseline_are_capped_to_the_newest(tmp_path):
     assert r["actions"] == 30 and r["baseline"] == 40
     assert count(s, "actions") == 10 and count(s, "baseline") == 20
     assert min(x[0] for x in s.db.execute("SELECT CAST(pid AS INT) FROM actions")) == 30     # os 10 mais novos
-    assert s.baseline_matrix()[0] == [59.0]                                                  # mais recente primeiro
+    # baseline_matrix: os mais recentes em ordem CRONOLÓGICA (split temporal do updater)
+    assert s.baseline_matrix()[0] == [40.0] and s.baseline_matrix()[-1] == [59.0]
 
 
 def test_prune_is_idempotent_and_audited(tmp_path):

@@ -21,11 +21,13 @@ from pathlib import Path
 
 import joblib
 import numpy as np
+import sklearn
 from sklearn.ensemble import IsolationForest
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from . import modelstore as ms
+from .features import FEATURE_META, FEATURE_NAMES, FeatureSchemaError, require_compatible_meta
 from .signing import (KeyRing, SignatureError, atomic_write, b64d, b64e, model_message,
                       pointer_message, read_regular_file, sha256_hex)
 
@@ -62,8 +64,24 @@ class Detector:
     def _read_verified(self, version: int):
         """Devolve (modelo, meta, sha256 do meta) SÓ se tudo estiver assinado e íntegro."""
         model_bytes, meta, meta_sha = ms.verify_bundle(self.dir, self.keys, version, MAX_MODEL_BYTES)
+        # Schema de features v2 mudou a ESCALA dos valores (mesmos nomes): modelo
+        # legado (sem feature_schema_version) pontuaria vetor novo errado em
+        # silêncio. Recusa ANTES do pickle; IA desliga e o baseline é reaprendido.
+        try:
+            require_compatible_meta(meta)
+        except FeatureSchemaError as e:
+            raise SignatureError(f"modelo v{version} incompatível: {e}") from e
         # Só agora (assinatura válida) os bytes chegam ao pickle.
         return joblib.load(io.BytesIO(model_bytes)), meta, meta_sha
+
+    def load_candidate(self, version: int):
+        """Carrega (modelo, threshold, meta) de uma versão SEM ativá-la.
+
+        Usado pelo updater para revalidar o candidato em quarentena (shadow)
+        antes de ativar. Mesma regra de ouro: assinatura verificada antes do
+        pickle; versão adulterada levanta SignatureError."""
+        model, meta, _ = self._read_verified(version)
+        return model, float(meta["threshold"]), meta
 
     def _read_pointer(self):
         return ms.read_pointer(self.dir)
@@ -119,7 +137,12 @@ class Detector:
         buf = io.BytesIO()
         joblib.dump(model, buf)
         model_bytes = buf.getvalue()
-        meta = {**metrics, "version": v, "threshold": float(threshold), "ts": time.time()}
+        # feature_names + versão do sklearn vão no meta ASSINADO: reordenar
+        # FEATURE_NAMES ou trocar o sklearn não muda a pontuação em silêncio
+        # (o carregamento confere o schema; a versão fica registrada p/ diagnóstico).
+        meta = {**metrics, "version": v, "threshold": float(threshold), "ts": time.time(),
+                **FEATURE_META,
+                "sklearn_version": sklearn.__version__}
         meta_bytes = json.dumps(meta, indent=2, sort_keys=True).encode("utf-8")
         kid, sig = self.keys.sign(
             model_message(v, sha256_hex(model_bytes), sha256_hex(meta_bytes)))

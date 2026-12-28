@@ -16,7 +16,7 @@ from .isolation import NetworkIsolator
 from .ransom import RansomwareMonitor
 from .detector import Detector
 from .store import Store
-from .updater import try_update
+from .updater import shadow_pending, try_update
 
 log = logging.getLogger("orcs")
 
@@ -36,6 +36,40 @@ IGNORE_AI = {"system", "systemd", "init", "kernel_task", "idle"}
 STAGE_FAIL_ALERT_AFTER = 3      # falhas consecutivas até virar alerta
 STAGE_BACKOFF_BASE_S = 5.0      # espera após a 2ª falha; dobra a cada falha
 
+# Deduplicação de achados (_seen, P1.7 da revisão): a chave é a identidade
+# (pid, create_time, regra, key_extra) — PID reaproveitado é outro processo e
+# alerta de novo. Dois relógios por chave:
+#   re-report à contenção a cada 15 min: achado persistente volta a alimentar a
+#     contenção depois que bloqueio/isolamento expiram, sem spam a cada ciclo;
+#   novo alerta gravado só a cada 1h: re-report de contenção NÃO duplica alerta
+#     (nem notificação, nem suspensão automática) — decisão documentada aqui e
+#     provada em tests/test_lote2_aprendizado.py.
+# Anomalia da IA (sev 2, sem contenção) re-alerta a cada 1h.
+SEEN_CONTAINMENT_COOLDOWN_S = 900.0
+SEEN_ALERT_COOLDOWN_S = 3600.0
+SEEN_IA_COOLDOWN_S = 3600.0
+SEEN_ABSENT_GRACE_S = 60.0      # ausente do snapshot por >60s: poda a chave
+SEEN_MAX_KEYS = 10000           # teto duro de memória do _seen
+LEARN_MAX_PER_NAME = 20         # teto por nome de processo em cada learn_once
+LEARN_EXCLUDE_SEVERITY = 4      # learn_once nunca aprende quem disparou sev>=4
+
+
+def _is_allowed(proc, allow) -> bool:
+    """Allowlist por identidade (orcs.identity: nome legado, path:/abs, sha256:).
+
+    Import tardio de propósito: se identity.py não estiver presente, cai para o
+    legado (nome minúsculo) em vez de derrubar o agente. Erro dentro de
+    is_allowed também cai para o nome — allowlist quebrada não cega o ciclo,
+    e o comportamento de reserva é o antigo, não "permitir tudo"."""
+    if not allow:
+        return False
+    try:
+        from .identity import is_allowed
+        return bool(is_allowed(proc, allow))
+    except Exception:  # noqa: BLE001 - reserva legada, ver docstring
+        name = (getattr(proc, "name", "") or "").strip().lower()
+        return bool(name) and name in {str(a).strip().lower() for a in allow}
+
 
 class Agent:
     def __init__(self, store: Store | None = None, auto_respond: bool = False,
@@ -44,7 +78,16 @@ class Agent:
                  isolate_allow=(), keep_remote_sessions: bool = True,
                  containment: Containment | None = None, scan_interval_s: float = 5.0,
                  net_response: str = "graduated", block_timeout_s: int = 3600,
-                 blocker: IpBlocker | None = None, notifier: Notifier | None = None):
+                 blocker: IpBlocker | None = None, notifier: Notifier | None = None,
+                 seen_cooldown_s: float = SEEN_CONTAINMENT_COOLDOWN_S,
+                 alert_cooldown_s: float = SEEN_ALERT_COOLDOWN_S,
+                 ia_cooldown_s: float = SEEN_IA_COOLDOWN_S,
+                 clock=None):
+        # clock monotônico injetável (teste do _seen); produção: time.monotonic.
+        self._clock = clock or time.monotonic
+        self.seen_cooldown_s = max(0.0, float(seen_cooldown_s))
+        self.alert_cooldown_s = max(0.0, float(alert_cooldown_s))
+        self.ia_cooldown_s = max(0.0, float(ia_cooldown_s))
         self.auto_respond = auto_respond
         self.auto_isolate = auto_isolate
         self.isolate_timeout_s = isolate_timeout_s
@@ -68,7 +111,9 @@ class Agent:
             self.store.add_alert("integridade", "modelo_adulterado", 5, 0, "orcs", ev, 0.0, [])
             log.critical("INTEGRIDADE: %s", ev)
         self._last_prune = 0.0
-        self._seen: set[tuple] = set()  # evita alertas repetidos do mesmo processo
+        # (pid, create_time, regra, key_extra) -> (último report à contenção,
+        # último alerta gravado), tempos monotônicos. Expira: ver constantes acima.
+        self._seen: dict[tuple, tuple[float, float]] = {}
         self._stage_failures: dict[str, int] = {}    # etapa -> falhas consecutivas
         self._stage_next_try: dict[str, float] = {}  # etapa -> monotonic da próxima tentativa
         self._stage_backoff_base_s = STAGE_BACKOFF_BASE_S
@@ -149,12 +194,64 @@ class Agent:
                                          "ts": time.time()}))
         os.replace(tmp, hb)
 
-    def learn_once(self):
-        """Registra o comportamento atual como 'normal'. Rode em máquina limpa."""
+    def learn_once(self, max_per_name: int = LEARN_MAX_PER_NAME) -> int:
+        """Registra o comportamento atual como 'normal'. Rode em máquina limpa.
+
+        Higiene (P1.8): processo que dispararia regra/netrule sev>=4 NUNCA entra
+        no baseline — aprender na presença de um shell reverso/minerador não pode
+        ensinar que ele é normal. Processo na allowlist também fica fora:
+        "ignorado a pedido do dono" não é sinônimo de comportamento normal (e ele
+        já está isento de regras/IA, não precisa estar no baseline). Teto por
+        nome por chamada para um programa com 200 processos não dominar o
+        baseline. Devolve a contagem REAL inserida, não o tamanho do snapshot.
+        (Beacon não é avaliado aqui: é estado de vários ciclos, não deste foto.)"""
+        if int(max_per_name) <= 0:
+            raise ValueError("max_per_name precisa ser positivo")
         procs = collector.snapshot_processes()
+        allow = self.store.allowed()
+        per_name: dict[str, int] = {}
+        inserted = 0
         for p in procs:
+            name = (p.name or "").lower()
+            if per_name.get(name, 0) >= int(max_per_name):
+                continue
+            if _is_allowed(p, allow):
+                continue
+            try:
+                findings = self._findings_for(p)
+            except Exception:  # noqa: BLE001 - não inspecionável não vira "normal"
+                log.exception("learn_once: não consegui avaliar %s (pid %s); fora do baseline",
+                              p.name, p.pid)
+                continue
+            if any(f.severity >= LEARN_EXCLUDE_SEVERITY for f in findings):
+                continue
             self.store.add_baseline(p.name, features.vectorize(p))
-        return len(procs)
+            per_name[name] = per_name.get(name, 0) + 1
+            inserted += 1
+        return inserted
+
+    # ---------------------------------------------------------------- _seen com expiração
+    @staticmethod
+    def _seen_key(pid, create_time, rule, key_extra=()) -> tuple:
+        extra = tuple(sorted(str(x) for x in (key_extra or ())))
+        return (pid, create_time, rule, extra)
+
+    def _prune_seen(self, live_identities=None, now: float | None = None):
+        """Poda o _seen: por idade (além do maior cooldown a chave não segura
+        mais nada) e por processo ausente do snapshot há mais que a graça de
+        60s (ausência de um ciclo pode ser falha transitória de coleta; processo
+        morto de verdade sai e, se o PID for reaproveitado, o create_time novo
+        já é outra chave). Teto duro de chaves por cima de tudo."""
+        now = self._clock() if now is None else now
+        max_age = max(self.seen_cooldown_s, self.alert_cooldown_s, self.ia_cooldown_s)
+        for key, (reported, _alerted) in list(self._seen.items()):
+            absent = live_identities is not None and (key[0], key[1]) not in live_identities
+            if now - reported > max_age or (absent and now - reported > SEEN_ABSENT_GRACE_S):
+                del self._seen[key]
+        if len(self._seen) > SEEN_MAX_KEYS:
+            oldest = sorted(self._seen, key=lambda k: self._seen[k][0])
+            for key in oldest[:len(self._seen) - SEEN_MAX_KEYS]:
+                del self._seen[key]
 
     def scan_once(self) -> list[dict]:
         """Um ciclo de detecção, etapa por etapa: coleta, IA, regras, beacon e
@@ -166,6 +263,7 @@ class Agent:
         if collected is None:
             return []
         procs, allow = collected
+        self._prune_seen({(p.pid, getattr(p, "create_time", None)) for p in procs})
 
         def _score():
             X = features.matrix(procs)
@@ -188,7 +286,7 @@ class Agent:
         ia_errors: list[Exception] = []
         ia_attempted = False
         for p, s, anom in zip(procs, scores, anomalies):
-            if p.name.lower() in allow:
+            if _is_allowed(p, allow):
                 continue
             net_by_pid[p.pid] = p
             feats = None
@@ -201,8 +299,10 @@ class Agent:
                 except Exception as e:  # noqa: BLE001 - um processo estranho não cega os outros
                     rule_errors.append(e)
             if anom and p.name.lower() not in IGNORE_AI and do_ia_alert:
-                key = (p.pid, "ia")
-                if key not in self._seen:
+                key = self._seen_key(p.pid, getattr(p, "create_time", None), "ia")
+                entry = self._seen.get(key)
+                now = self._clock()
+                if entry is None or now - entry[1] >= self.ia_cooldown_s:
                     ia_attempted = True
                     try:
                         self.store.add_alert("ia", "anomalia_comportamental", 2, p.pid,
@@ -211,7 +311,7 @@ class Agent:
                     except Exception as e:  # noqa: BLE001
                         ia_errors.append(e)   # sem marcar _seen: tenta de novo no próximo ciclo
                     else:
-                        self._seen.add(key)
+                        self._seen[key] = (now, now)
                         alerts.append({"fonte": "ia", "regra": "anomalia_comportamental",
                                        "sev": 2, "pid": p.pid, "processo": p.name,
                                        "detalhe": f"score={s:.3f}"})
@@ -235,7 +335,7 @@ class Agent:
                 beacon_found, beacon_errors = [], [e]
             for f in beacon_found:
                 p = net_by_pid.get(f.pid)
-                if p is None or p.name.lower() in allow:
+                if p is None or _is_allowed(p, allow):
                     continue
                 try:
                     if self._record(f, p, 0.0, features.vectorize(p), alerts,
@@ -270,14 +370,33 @@ class Agent:
         return found
 
     def _record(self, f, p, score, feats, alerts, key_extra=()) -> bool:
-        """Grava o alerta (uma vez por processo+regra). Devolve True se era novo."""
-        key = (f.pid, f.rule, tuple(key_extra))
-        if key in self._seen:
+        """Registra um achado. Devolve True quando ele deve alimentar a contenção
+        NESTE ciclo: primeira vez, ou re-report após ``seen_cooldown_s`` (15 min)
+        de achado persistente — é isso que re-dispara a contenção depois que um
+        bloqueio/isolamento expira. Dentro do cooldown devolve False (sem spam
+        a cada ciclo de 5s).
+
+        Alerta gravado/notificação/suspensão automática têm cooldown MAIOR
+        (``alert_cooldown_s``, 1h): o re-report de 15 min alimenta a contenção
+        sem duplicar alerta no banco. A chave inclui create_time: PID
+        reaproveitado por outro processo alerta como novo, na hora."""
+        create_time = getattr(p, "create_time", None)
+        if create_time is None:
+            create_time = getattr(f, "create_time", None)
+        key = self._seen_key(f.pid, create_time, f.rule, key_extra)
+        now = self._clock()
+        entry = self._seen.get(key)
+        if entry is not None and now - entry[0] < self.seen_cooldown_s:
             return False
+        alert_due = entry is None or now - entry[1] >= self.alert_cooldown_s
         source = "rede" if f.rule in netrules.NETWORK_RULES and f.rule not in rules_names() else "regra"
-        # _seen só depois de gravar: se o banco falhar, o achado volta no próximo ciclo.
-        self.store.add_alert(source, f.rule, f.severity, f.pid, f.process, f.detail, float(score), feats)
-        self._seen.add(key)
+        if alert_due:
+            # _seen só depois de gravar: se o banco falhar, o achado volta no próximo ciclo.
+            self.store.add_alert(source, f.rule, f.severity, f.pid, f.process, f.detail,
+                                 float(score), feats)
+        self._seen[key] = (now, now if alert_due else entry[1])
+        if not alert_due:
+            return True     # só contenção: sem alerta/notificação/suspensão duplicados
         if self.auto_respond and response.should_auto_suspend(f.severity):
             # Suspender quebrado não pode perder o alerta nem a contenção do achado.
             def _suspend():
@@ -397,8 +516,11 @@ class Agent:
             self._notify("ORCS: possível ransomware", inc.summary(), key="ransomware")
             if self.auto_respond:
                 for sp in inc.suspects:
+                    if not sp.get("dominant"):
+                        continue  # ambíguo: editor/sync/backup não são suspensos por proximidade
                     def _suspend(sp=sp):
-                        r = response.suspend(sp["pid"], expected_name=sp["name"])
+                        r = response.suspend(sp["pid"], expected_name=sp["name"],
+                                             expected_create_time=sp.get("create_time"))
                         self.store.log_action("suspend(ransomware)", sp["pid"], sp["name"],
                                               r.ok, r.message)
                         log.warning("RANSOMWARE: %s", r.message)
@@ -429,17 +551,20 @@ class Agent:
         tentativa cara não se repete a cada ciclo — só no próximo intervalo.
         Sem alertas novos o relógio não avança (a contagem é barata e o update
         sai assim que houver alerta); se a própria contagem falhar repetido,
-        o backoff da etapa segura as tentativas."""
+        o backoff da etapa segura as tentativas. Exceção: candidato em
+        quarentena (shadow) dispensa alerta novo — senão ele nunca ativaria
+        numa máquina quieta; try_update em quarentena não vencida é barato."""
         if time.time() - self.last_update < min_interval_s:
             return None
         if not self._stage_due("updater"):
             return None
         try:
             recent = self.store.count_alerts_since_update(self.last_update)
+            in_shadow = shadow_pending(self.store) is not None
         except Exception as e:  # noqa: BLE001
             self._register_stage_failure("updater", e, backoff_cap_s=900.0)
             return None
-        if recent < min_alerts:
+        if recent < min_alerts and not in_shadow:
             return None
         self.last_update = time.time()
         try:
