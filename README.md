@@ -1,8 +1,17 @@
 # ORCS
 
-Agente de segurança em Python para computador e notebook (Windows, Linux, macOS).
-Combina regras de comportamento, detecção de anomalias com IA (IsolationForest), monitor de
-ransomware e isolamento de rede, e se atualiza sozinho com um portão de validação.
+**Agente experimental de detecção comportamental, monitor de ransomware e contenção de rede,
+em Python.** Projeto pessoal, em desenvolvimento ativo.
+
+Ele observa processos e conexões, aprende o "normal" da máquina (IsolationForest), vigia
+pastas contra criptografia em massa e, quando a evidência é forte, pode suspender o processo
+suspeito e conter a rede — sempre com prazo e restauração automática. Por padrão ele instala
+em **modo observação: só alerta**, sem suspender nem isolar nada.
+
+O que ele **não** é: não é antivírus comercial, não analisa e-mail, links nem navegador
+(não é anti-phishing no sentido clássico) e não substitui backup. O caminho testado de
+verdade é o Linux; no Windows e no macOS o isolamento de rede ainda não foi validado em
+máquina real — leia [Limitações](#limitações-leia-antes-de-confiar) antes de confiar.
 
 ## Instalação
 

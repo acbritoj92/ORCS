@@ -1,0 +1,16 @@
+ORCS - agente experimental de seguranca
+
+O ORCS e um projeto pessoal, experimental, de deteccao comportamental,
+monitor de ransomware e contencao de rede. Ele NAO e um antivirus
+comercial e nao substitui backup nem o antivirus do sistema.
+
+A instalacao padrao e em modo OBSERVACAO: ele aprende o uso normal do
+computador e apenas alerta. Nao suspende processos nem corta a rede
+automaticamente.
+
+Aviso importante: o isolamento de rede no Windows ainda nao foi validado
+em maquina real. Use por sua conta e risco, mantenha backups em dia e
+leia as limitacoes no README do projeto:
+https://github.com/acbritoj92/ORCS
+
+Para remover: Configuracoes > Aplicativos > ORCS > Desinstalar.

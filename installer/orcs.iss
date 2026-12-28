@@ -25,7 +25,7 @@ Name: "pt"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
 
 [Files]
 Source: "..\build\ORCS\python\*"; DestDir: "{app}\python"; Flags: recursesubdirs createallsubdirs ignoreversion
-Source: "LEIA-ME-TESTE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "LEIA-ME.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\ORCS\src\*"; DestDir: "{app}\src"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Run]
