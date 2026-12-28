@@ -5,6 +5,26 @@ O formato segue, de forma simplificada, o [Keep a Changelog](https://keepachange
 as versões seguem [SemVer](https://semver.org/lang/pt-BR/) na medida do possível para um
 projeto experimental.
 
+## [0.9.1] - 2026-12-28
+
+Correções a partir da **primeira validação em Windows real** (runner do GitHub Actions,
+instalador da v0.9.0): 8 passos passaram — administrador, SHA256 do instalador, instalação
+silenciosa, tarefa agendada rodando, `doctor`, `selftest --firewall`, bloquear/desbloquear
+IP e desinstalação limpa. Dois falharam, e são os dois itens abaixo.
+
+### Corrigido
+
+- **Isolamento repetido no Windows:** o `netsh advfirewall export` não sobrescreve arquivo
+  existente, e o `fw_backup.wfw` do isolamento anterior sobrava no disco — o segundo
+  isolamento morria no export. Agora o export vai para um arquivo temporário único e é
+  renomeado atomicamente por cima do backup antigo; o restore apaga o backup depois de
+  importar (e mantém se o import falhar, para nova tentativa); backup órfão sem isolamento
+  ativo é descartado na reconciliação.
+- **Regra de bloqueio explícita no isolamento Windows** (`ORCS_ISOLATION_BLOCK_*`): o
+  `blockoutbound` sozinho é só a ação padrão e uma regra allow pré-existente furava o
+  isolamento. A correção já estava no código depois da v0.9.0; esta versão é a primeira
+  release que a leva no instalador, e o script de validação confere a regra pelo nome.
+
 ## [0.9.0] - 2026-12-28
 
 Rodada de endurecimento depois de uma revisão técnica completa do código. O foco não foi

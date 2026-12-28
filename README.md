@@ -12,8 +12,9 @@ em **modo observação: só alerta**, sem suspender nem isolar nada.
 
 O que ele **não** é: não é antivírus comercial, não analisa e-mail, links nem navegador
 (não é anti-phishing no sentido clássico) e não substitui backup. O caminho testado de
-verdade é o Linux; no Windows e no macOS o isolamento de rede ainda não foi validado em
-máquina real — leia [Limitações](#limitações-leia-antes-de-confiar) antes de confiar.
+verdade é o Linux; no Windows há validação automatizada do instalador e do isolamento
+num runner real do GitHub Actions (não substitui máquina de usuário comum) e no macOS o
+isolamento ainda não foi validado em máquina real — leia [Limitações](#limitações-leia-antes-de-confiar) antes de confiar.
 
 ![Painel do ORCS: veredito, últimas 24 horas, saúde do serviço e alertas](docs/dashboard.png)
 
@@ -121,7 +122,7 @@ Salvaguardas:
 | Sistema | Mecanismo | Situação dos testes |
 |---|---|---|
 | Linux | `nft` (ou `iptables`) | Testado de verdade em namespace de rede descartável, inclusive o disparo automático por um shell reverso real |
-| Windows | `netsh advfirewall` (export/import do backup) | Só comandos gerados (modo simulado) |
+| Windows | `netsh advfirewall` (export/import do backup) | Validado em runner Windows real do GitHub Actions ([docs/validacao-windows.md](docs/validacao-windows.md)); máquina de usuário comum ainda não |
 | macOS | `pf` | Só comandos gerados (modo simulado) |
 
 No Windows, restaurar reimporta o backup feito no início: mudanças de firewall feitas durante o
@@ -258,7 +259,7 @@ linha não consegue injetar diretivas.
 |---|---|---|
 | Linux | systemd | Arquivo validado com `systemd-analyze verify`; supervisor testado com processos reais |
 | macOS | launchd (plist) | Só sintaxe e conteúdo. **Nunca executado** |
-| Windows | Agendador de Tarefas (XML) + `icacls` | Só sintaxe e conteúdo. **Nunca executado** |
+| Windows | Agendador de Tarefas (XML) + `icacls` | Instalação silenciosa e tarefa rodando validadas em runner Windows real |
 
 ## Painel
 
@@ -313,8 +314,9 @@ baseline: períodos de aprendizado — excluindo quem disparou regra grave duran
 - A atribuição do culpado precisa enxergar o processo: sem privilégios, processos de outros
   usuários ficam invisíveis. Ransomware que injeta código em processos legítimos pode apontar o
   processo errado ou nenhum.
-- Windows e macOS: isolamento nunca foi executado em máquinas reais, só gerado e testado em
-  modo simulado. Teste com `--dry-run` e com prazo curto antes de ligar `--auto-isolate`.
+- Windows: isolamento validado em runner real do GitHub Actions, não em máquina física de
+  usuário comum. macOS: nunca executado em máquina real, só modo simulado. Teste com
+  `--dry-run` e com prazo curto antes de ligar `--auto-isolate`.
 - Isolar bloqueia também DNS e atualizações; só o que estiver em `--allow` passa.
 - **Quem já é root/administrador vence tudo isto.** Pode parar o serviço, trocar a chave de
   confiança e assinar o que quiser. A proteção vale contra processos *sem* privilégio, corrupção
