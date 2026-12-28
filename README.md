@@ -348,7 +348,7 @@ baseline: períodos de aprendizado — excluindo quem disparou regra grave duran
 
 ## O que ainda falta (honestamente)
 
-- Windows e macOS: isolamento e bloqueio nunca rodaram em máquinas reais.
+- Windows: há validação automatizada do instalador num Windows real do GitHub Actions ([docs/validacao-windows.md](docs/validacao-windows.md)), mas ela não substitui o teste numa máquina física/VM de usuário comum. macOS: isolamento e bloqueio nunca rodaram em máquina real.
 - Sem base de ataques reais para treino/validação e sem teste de intrusão independente.
 - Sem feed de reputação de IPs; sem rotação do log de auditoria.
 - Sem assinatura de código, instalador gráfico nem auto-atualização do próprio software.

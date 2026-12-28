@@ -398,6 +398,11 @@ def run_selftest(firewall: bool = False) -> list[tuple[str, bool, str]]:
                 elif b.backend == "iptables":
                     present = DOC_IP in subprocess.run(["iptables", "-S", "ORCS_BLK_OUT"],
                                                        capture_output=True, text=True).stdout
+                elif b.backend == "netsh":
+                    present = subprocess.run(
+                        ["netsh", "advfirewall", "firewall", "show", "rule",
+                         "name=ORCS_BLOCK_OUT_0"],
+                        capture_output=True, text=True).returncode == 0
                 u = b.unblock()
                 gone = None
                 if b.backend == "nft":
@@ -406,6 +411,11 @@ def run_selftest(firewall: bool = False) -> list[tuple[str, bool, str]]:
                 elif b.backend == "iptables":
                     gone = "ORCS_BLK" not in subprocess.run(["iptables", "-S"], capture_output=True,
                                                                  text=True).stdout
+                elif b.backend == "netsh":
+                    gone = subprocess.run(
+                        ["netsh", "advfirewall", "firewall", "show", "rule",
+                         "name=ORCS_BLOCK_OUT_0"],
+                        capture_output=True, text=True).returncode != 0
                 ok = u.ok and present is not False and gone is not False
                 return ok, f"regra {'presente' if present else 'aplicada'} e removida ({b.backend})"
         else:

@@ -414,6 +414,35 @@ def _linux_ipt_restore() -> list[list[str]]:
     return cmds
 
 
+def _complement_ranges(nets: list[str], version: int) -> list[str]:
+    """Faixas ``inicio-fim`` de tudo que NÃO está em ``nets`` (loopback sempre fora).
+
+    No Windows, ``blockoutbound`` é só a ação PADRÃO: qualquer regra allow
+    pré-existente de um programa comum fura o isolamento. Regra block, por
+    outro lado, vence allow — então o isolamento de verdade é bloquear
+    explicitamente o complemento da allowlist, e liberar só o que foi pedido.
+    """
+    loopback = "127.0.0.0/8" if version == 4 else "::1/128"
+    allowed = [ipaddress.ip_network(n) for n in nets] + [ipaddress.ip_network(loopback)]
+    collapsed = sorted(ipaddress.collapse_addresses(allowed),
+                       key=lambda n: int(n.network_address))
+    max_addr = (1 << (32 if version == 4 else 128)) - 1
+    ranges, cursor = [], 0
+    for net in collapsed:
+        start, end = int(net.network_address), int(net.broadcast_address)
+        if cursor < start:
+            ranges.append((cursor, start - 1))
+        cursor = max(cursor, end + 1)
+    if cursor <= max_addr:
+        ranges.append((cursor, max_addr))
+    cls = ipaddress.IPv4Address if version == 4 else ipaddress.IPv6Address
+    return [f"{cls(a)}-{cls(b)}" for a, b in ranges]
+
+
+def _windows_block_ranges(v4: list[str], v6: list[str]) -> list[str]:
+    return _complement_ranges(v4, 4) + _complement_ranges(v6, 6)
+
+
 def _windows_isolate(v4: list[str], v6: list[str], backup: str) -> list[list[str]]:
     cmds = [
         ["netsh", "advfirewall", "export", backup],
@@ -426,17 +455,34 @@ def _windows_isolate(v4: list[str], v6: list[str], backup: str) -> list[list[str
             cmds.append(["netsh", "advfirewall", "firewall", "add", "rule",
                          f"name={WIN_PREFIX}_ALLOW_{d.upper()}_{i}", f"dir={d}",
                          "action=allow", f"remoteip={net}"])
+    # Block explícito do complemento: sem isto, allow pré-existente fura o isolamento.
+    for i, rng in enumerate(_windows_block_ranges(v4, v6)):
+        for d in ("out", "in"):
+            cmds.append(["netsh", "advfirewall", "firewall", "add", "rule",
+                         f"name={WIN_PREFIX}_BLOCK_{d.upper()}_{i}", f"dir={d}",
+                         "action=block", f"remoteip={rng}"])
+    return cmds
+
+
+def _windows_delete_own(allow_count: int) -> list[list[str]]:
+    """Apaga regras ALLOW/BLOCK nossas. Índices BLOCK vão até allow_count+1
+    (complemento de n redes tem no máximo n+2 faixas); apagar o que não existe
+    é erro benigno ("no rules match") para quem chama."""
+    cmds = []
+    for i in range(allow_count):
+        for d in ("OUT", "IN"):
+            cmds.append(["netsh", "advfirewall", "firewall", "delete", "rule",
+                         f"name={WIN_PREFIX}_ALLOW_{d}_{i}"])
+    for i in range(allow_count + 2):
+        for d in ("OUT", "IN"):
+            cmds.append(["netsh", "advfirewall", "firewall", "delete", "rule",
+                         f"name={WIN_PREFIX}_BLOCK_{d}_{i}"])
     return cmds
 
 
 def _windows_restore(allow_count: int, backup: str) -> list[list[str]]:
     # "import" devolve o firewall exatamente ao estado salvo antes do isolamento.
-    cmds = [["netsh", "advfirewall", "import", backup]]
-    for i in range(allow_count):
-        for d in ("OUT", "IN"):
-            cmds.append(["netsh", "advfirewall", "firewall", "delete", "rule",
-                         f"name={WIN_PREFIX}_ALLOW_{d}_{i}"])
-    return cmds
+    return [["netsh", "advfirewall", "import", backup]] + _windows_delete_own(allow_count)
 
 
 def _mac_rules_text(v4: list[str], v6: list[str]) -> str:
@@ -569,9 +615,7 @@ class NetworkIsolator:
         if backend in ("nft", "iptables"):
             return self.plan_restore(allow_count, backend=backend)
         if backend == "netsh":
-            return [["netsh", "advfirewall", "firewall", "delete", "rule",
-                     f"name={WIN_PREFIX}_ALLOW_{d}_{i}"]
-                    for i in range(allow_count) for d in ("OUT", "IN")]
+            return _windows_delete_own(allow_count)
         return []
 
     # --- execução ---
@@ -634,18 +678,21 @@ class NetworkIsolator:
                 done += d
                 real += [e for e in errors if not _benign_restore_error("netsh", e[2])]
             else:
-                for i in range(64):
-                    probe = ["netsh", "advfirewall", "firewall", "show", "rule",
-                             f"name={WIN_PREFIX}_ALLOW_OUT_{i}"]
-                    rc, out = self.runner.run(probe)
-                    done.append(probe)
-                    if rc != 0:
-                        break
-                    cmds = self.plan_cleanup(1, backend="netsh")
-                    cmds = [[a.replace("_0", f"_{i}") for a in c] for c in cmds]
-                    d, errors = self._run_all(cmds, ignore_errors=True)
-                    done += d
-                    real += [e for e in errors if not _benign_restore_error("netsh", e[2])]
+                # sem estado confiável: sonda e apaga ALLOW e BLOCK em sequência
+                for kind in ("ALLOW", "BLOCK"):
+                    for i in range(64):
+                        probe = ["netsh", "advfirewall", "firewall", "show", "rule",
+                                 f"name={WIN_PREFIX}_{kind}_OUT_{i}"]
+                        rc, out = self.runner.run(probe)
+                        done.append(probe)
+                        if rc != 0:
+                            break
+                        cmds = [["netsh", "advfirewall", "firewall", "delete", "rule",
+                                 f"name={WIN_PREFIX}_{kind}_{d}_{i}"] for d in ("OUT", "IN")]
+                        d, errors = self._run_all(cmds, ignore_errors=True)
+                        done += d
+                        real += [e for e in errors
+                                 if not _benign_restore_error("netsh", e[2])]
             return done, real
         return [], [([], 1, f"backend desconhecido: {backend}")]
 
@@ -870,19 +917,23 @@ class NetworkIsolator:
                 found = found or rc == 0
             return found, cmds
         if backend == "netsh":
-            cmd = ["netsh", "advfirewall", "firewall", "show", "rule",
-                   f"name={WIN_PREFIX}_ALLOW_OUT_0"]
-            rc, _out = self.runner.run(cmd)
+            # ALLOW pode não existir (isolamento sem allowlist); BLOCK sempre existe.
+            cmds = [["netsh", "advfirewall", "firewall", "show", "rule",
+                     f"name={WIN_PREFIX}_{kind}_OUT_0"] for kind in ("ALLOW", "BLOCK")]
+            found = False
+            for cmd in cmds:
+                rc, _out = self.runner.run(cmd)
+                found = found or rc == 0
             blocked, probe = self._windows_policy_blocked()
-            if rc == 0:
-                return True, [cmd, *probe]
+            if found:
+                return True, [*cmds, *probe]
             if blocked and (self.dir / "fw_backup.wfw").exists():
-                return True, [cmd, *probe]   # política cortada + backup nosso: órfã provável
+                return True, [*cmds, *probe]   # política cortada + backup nosso: órfã provável
             if blocked:
                 # blockoutbound sem regra nossa e sem backup pode ser escolha do usuário:
                 # não inventar órfã nem marcar estado por isso.
-                return None, [cmd, *probe]
-            return False, [cmd, *probe]
+                return None, [*cmds, *probe]
+            return False, [*cmds, *probe]
         return None, []               # pf: sem marca própria confiável para sondar
 
     def reconcile(self) -> dict:

@@ -231,3 +231,27 @@ def test_real_isolation_in_disposable_network_namespace():
     fails = [ln for ln in out.splitlines() if ln.startswith("FAIL")]
     assert p.returncode == 0 and not fails, out[-3000:]
     assert "RESUMO" in out and sum(ln.startswith("PASS") for ln in out.splitlines()) >= 40, out[-1500:]
+
+
+def test_windows_isolation_blocks_complement_explicitly(tmp_path):
+    """blockoutbound é só padrão: allow pré-existente furaria. Tem de haver
+    regra block explícita cobrindo tudo fora da allowlist (e fora do loopback)."""
+    i, r = dry(tmp_path, os_name="windows")
+    assert i.isolate(allow=["192.168.1.10"]).ok
+    cmds = flat(r)
+    blocks = [c for c in cmds if "ORCS_ISOLATION_BLOCK_" in c and "add rule" in c]
+    assert blocks and all("action=block" in c for c in blocks)
+    assert any("remoteip=128.0.0.0-192.168.1.9" in c for c in blocks)
+    assert any("remoteip=192.168.1.11-255.255.255.255" in c for c in blocks)
+    assert not any("127." in c.split("remoteip=")[-1] for c in blocks)
+    plan = [" ".join(c) for c in i.plan_restore(1)]
+    assert any("delete rule name=ORCS_ISOLATION_BLOCK_OUT_0" in c for c in plan)
+    assert any("delete rule name=ORCS_ISOLATION_BLOCK_IN_2" in c for c in plan)
+
+
+def test_windows_isolation_without_allowlist_still_blocks(tmp_path):
+    i, r = dry(tmp_path, os_name="windows")
+    assert i.isolate().ok
+    cmds = flat(r)
+    assert any("ORCS_ISOLATION_BLOCK_OUT_0" in c and "action=block" in c for c in cmds)
+    assert not any("ORCS_ISOLATION_ALLOW_" in c and "add rule" in c for c in cmds)
