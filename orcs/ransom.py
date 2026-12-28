@@ -27,6 +27,16 @@ Depois de um incidente, tenta atribuir a culpa a processos que escrevem muito em
 têm arquivos abertos (ou diretório de trabalho) dentro das pastas vigiadas. Só o suspeito
 dominante (muito à frente dos demais) é marcado como tal; os outros vão como fracos, para
 a resposta não suspender editor/sync/backup junto com o culpado.
+
+Performance (revisão 27/12, item 13): a varredura completa usa cache de
+listagem por diretório (mtime do diretório inalterado = mesmas entradas; o
+conteúdo de cada arquivo continua conferido por stat a cada varredura, porque
+modificar arquivo não muda o mtime da pasta). E se a varredura completa ficar
+cara (acima do orçamento) numa pasta quieta, ela espaça adaptativamente — mas
+o canário, que é barato e é o sinal crítico, é conferido em TODO poll, e
+qualquer atividade detectada volta o ritmo ao normal na hora. Detecção de
+massa/entropia pode atrasar até o teto do espaçamento só nesse cenário
+(varredura cara + quietude); canário nunca atrasa.
 """
 from __future__ import annotations
 
@@ -258,13 +268,28 @@ def _mark_dominant(suspects: list[dict]) -> list[dict]:
 class RansomwareMonitor:
     def __init__(self, watch_dirs, state_dir: Path | None = None, window_s: float = 15.0,
                  mass_threshold: int = 30, max_files: int = 50000,
-                 cooldown_s: float = 20.0, long_window_s: float = 600.0):
+                 cooldown_s: float = 20.0, long_window_s: float = 600.0,
+                 scan_budget_s: float = 1.0, max_scan_interval_s: float = 30.0,
+                 dir_cache_ttl_s: float = 60.0):
         self.dirs = [str(Path(d).resolve()) for d in watch_dirs]
         self.window_s = window_s
         self.long_window_s = max(float(long_window_s), float(window_s))
         self.mass_threshold = mass_threshold
         self.max_files = max_files
         self.cooldown_s = cooldown_s
+        # Backoff adaptativo da varredura completa (ver docstring do módulo):
+        # só espaça se um poll completo custar mais que o orçamento E estiver
+        # quieto; o teto limita o atraso máximo dos sinais de massa/entropia.
+        self.scan_budget_s = float(scan_budget_s)
+        self.max_scan_interval_s = float(max_scan_interval_s)
+        self.dir_cache_ttl_s = float(dir_cache_ttl_s)
+        self._scan_interval_s = 0.0        # 0 = varredura completa em todo poll
+        self._next_full_scan_at = 0.0
+        self.last_scan_s = 0.0             # duração do último poll completo
+        self.full_scans = 0
+        self.skipped_polls = 0             # polls só-canário (backoff ativo)
+        # pasta -> (mtime_ns, instante do cache, ((caminho, é_dir, é_arquivo), ...))
+        self._dir_cache: dict[str, tuple] = {}
         self.state_dir = Path(state_dir) if state_dir else None
         self._snap: dict[str, tuple[int, int]] = {}
         # (ts, changed, high_entropy, renamed, notes, ext_hits) — retidos pela janela longa
@@ -284,29 +309,76 @@ class RansomwareMonitor:
         self._load_canary_state()
 
     # ------------------------------------------------------------ varredura
-    def _scan(self) -> dict[str, tuple[int, int]]:
+    def _list_dir(self, d: str, now: float):
+        """Entradas de uma pasta: ((caminho, nome, é_dir, é_arquivo), ...).
+
+        Cache por mtime do diretório: criar/apagar/renomear entrada muda o
+        mtime da pasta, então mtime igual = mesma listagem (sem scandir).
+        Modificar o CONTEÚDO de um arquivo não muda o mtime da pasta — por
+        isso o stat de cada arquivo continua sendo feito em toda varredura.
+        O TTL limita o estrago de sistemas de arquivos com mtime grosseiro
+        (ex.: FAT, resolução de 2s): passado o TTL, relista mesmo sem mudança."""
+        try:
+            mtime_ns = os.stat(d).st_mtime_ns
+        except OSError:
+            self._dir_cache.pop(d, None)
+            return ()
+        hit = self._dir_cache.get(d)
+        if hit is not None and hit[0] == mtime_ns and now - hit[1] < self.dir_cache_ttl_s:
+            return hit[2]
+        entries = []
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    try:
+                        entries.append((e.path, e.name,
+                                        e.is_dir(follow_symlinks=False),
+                                        e.is_file(follow_symlinks=False)))
+                    except OSError:
+                        continue
+        except OSError:
+            self._dir_cache.pop(d, None)
+            return ()
+        entries = tuple(entries)
+        self._dir_cache[d] = (mtime_ns, now, entries)
+        return entries
+
+    def _scan(self, now: float | None = None) -> dict[str, tuple[int, int]]:
+        now = time.time() if now is None else now
         snap: dict[str, tuple[int, int]] = {}
         stack = list(self.dirs)
+        visited = set()
         while stack and len(snap) < self.max_files:
             d = stack.pop()
-            try:
-                with os.scandir(d) as it:
-                    for e in it:
-                        try:
-                            if e.is_dir(follow_symlinks=False):
-                                if e.name not in SKIP_DIRS:
-                                    stack.append(e.path)
-                            elif e.is_file(follow_symlinks=False):
-                                st = e.stat(follow_symlinks=False)
-                                snap[e.path] = (st.st_mtime_ns, st.st_size)
-                        except OSError:
-                            continue
-            except OSError:
+            if d in visited:
                 continue
+            visited.add(d)
+            for path, name, is_dir, is_file in self._list_dir(d, now):
+                if is_dir:
+                    if name not in SKIP_DIRS:
+                        stack.append(path)
+                elif is_file:
+                    try:
+                        st = os.stat(path, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    snap[path] = (st.st_mtime_ns, st.st_size)
+                    if len(snap) >= self.max_files:
+                        break
+        # Pasta que sumiu/saiu da vigia não fica no cache para sempre. Só poda
+        # quando a varredura foi completa (sem bater no teto de arquivos):
+        # com teto, pastas não visitadas ainda existem e o cache delas vale.
+        if len(snap) < self.max_files:
+            for d in list(self._dir_cache):
+                if d not in visited:
+                    del self._dir_cache[d]
         return snap
 
     def baseline(self):
         """Fotografa o estado atual como referência. Chamar depois de deploy_canaries()."""
+        self._dir_cache.clear()
+        self._scan_interval_s = 0.0
+        self._next_full_scan_at = 0.0
         self._snap = self._scan()
         self._events.clear()
         self._reported_warning = None
@@ -621,8 +693,58 @@ class RansomwareMonitor:
         }
 
     def poll(self, now: float | None = None) -> RansomIncident | None:
+        """Um poll. Completo por padrão; só-canário quando o backoff adaptativo
+        espaçou a varredura (cara + quieta). O canário é conferido sempre."""
         now = time.time() if now is None else now
-        new = self._scan()
+        if now < self._next_full_scan_at:
+            return self._poll_canary_only(now)
+        t0 = time.perf_counter()
+        incident, changed = self._poll_full(now)
+        duration = time.perf_counter() - t0
+        self.last_scan_s = duration
+        self.full_scans += 1
+        if changed > 0 or incident is not None or duration <= self.scan_budget_s:
+            # Atividade (ou varredura barata): ritmo normal, sem espaçar.
+            # Espaçamento só existe para pasta quieta com varredura cara.
+            self._scan_interval_s = 0.0
+        else:
+            # Alvo: a varredura custar no máximo ~10% do tempo, com teto.
+            self._scan_interval_s = min(self.max_scan_interval_s, duration / 0.10)
+            log.info("ransomware: varredura completa custou %.2fs numa pasta quieta; "
+                     "espaçando para %.0fs (canários seguem a cada poll)",
+                     duration, self._scan_interval_s)
+        self._next_full_scan_at = now + self._scan_interval_s
+        return incident
+
+    def perf_stats(self) -> dict:
+        """Números da varredura para status/doctor (ver agent.cycle_metrics)."""
+        return {"last_scan_ms": round(self.last_scan_s * 1000, 1),
+                "scan_interval_s": round(self._scan_interval_s, 1),
+                "full_scans": self.full_scans, "skipped_polls": self.skipped_polls,
+                "files": len(self._snap), "dirs_cached": len(self._dir_cache)}
+
+    def _poll_canary_only(self, now: float) -> RansomIncident | None:
+        """Poll barato durante o backoff: só os canários (poucos arquivos).
+        Violação aqui é o mesmo incidente crítico do poll completo, consome os
+        eventos acumulados e cancela o espaçamento — o próximo poll é completo."""
+        self.skipped_polls += 1
+        hits = self._check_canaries()
+        if not hits:
+            return None
+        self._scan_interval_s = 0.0
+        self._next_full_scan_at = 0.0
+        self._last_incident = now
+        self._events.clear()
+        self._reported_warning = None
+        self.sample_io()    # atribuição com delta fresco, cobrindo o espaçamento
+        return RansomIncident(
+            severity=5, score=100,
+            reasons=[f"arquivo-isca violado ({len(hits)})"],
+            files=list(hits)[:10], canary_hit=True, suspects=self.attribute())
+
+    def _poll_full(self, now: float):
+        """Varredura completa + sinais. Devolve (incidente|None, arquivos mudados)."""
+        new = self._scan(now)
         old = self._snap
         created = new.keys() - old.keys()
         deleted = old.keys() - new.keys()
@@ -684,10 +806,10 @@ class RansomwareMonitor:
 
         if score < 40:
             self._reported_warning = None    # acúmulo zerou/esfriou: próximo aviso é novo
-            return None
+            return None, changed
         severity = 5 if (canary_hits or score >= 70) else 3
         if now - self._last_incident < self.cooldown_s and not canary_hits:
-            return None                      # evidência fica na janela; emite ao sair do cooldown
+            return None, changed             # evidência fica na janela; emite ao sair do cooldown
         if severity == 3 and self._reported_warning is not None:
             # Mesmo acúmulo da janela longa não repete o aviso: só com evidência nova
             # relevante (ou escalação para crítico, que não passa por aqui).
@@ -696,7 +818,7 @@ class RansomwareMonitor:
                 long_totals[k] - prev["totals"][k] >= _REWARN_INCREMENT[k]
                 for k in _REWARN_INCREMENT)
             if not grew:
-                return None
+                return None, changed
         self._last_incident = now
         if severity >= 5:
             # Incidente crítico consome os eventos: os mesmos arquivos não geram outro
@@ -708,4 +830,4 @@ class RansomwareMonitor:
         return RansomIncident(
             severity=severity, score=score, reasons=reasons,
             files=list(self._recent_files)[-10:], canary_hit=bool(canary_hits),
-            suspects=self.attribute() if severity >= 5 else [])
+            suspects=self.attribute() if severity >= 5 else []), changed

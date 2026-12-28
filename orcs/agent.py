@@ -53,6 +53,18 @@ SEEN_MAX_KEYS = 10000           # teto duro de memória do _seen
 LEARN_MAX_PER_NAME = 20         # teto por nome de processo em cada learn_once
 LEARN_EXCLUDE_SEVERITY = 4      # learn_once nunca aprende quem disparou sev>=4
 
+# Cache de pontuação da IA (revisão 27/12, item 13): a floresta pontuava TODOS
+# os processos a cada ciclo. Processo conhecido (pid+create_time) cuja parte
+# "material" do vetor não mudou — conexões, IPs remotos, threads, pasta
+# suspeita, porta suspeita, tamanho da cmdline, entropia do nome — reusa o
+# score por até IA_RESCORE_S; processo novo ou materialmente alterado pontua
+# na hora. O que pode atrasar até esse teto é só anomalia (sev 2) causada
+# apenas por CPU/memória/idade, que são as features voláteis fora da chave;
+# regras, beacon e contenção não usam este cache. Troca de modelo invalida.
+IA_RESCORE_S = 30.0
+IA_CACHE_MAX = 10000
+_IA_MATERIAL_IDX = (2, 3, 4, 6, 7, 8, 9)   # índices em features.FEATURE_NAMES
+
 
 def _is_allowed(proc, allow) -> bool:
     """Allowlist por identidade (orcs.identity: nome legado, path:/abs, sha256:).
@@ -82,6 +94,7 @@ class Agent:
                  seen_cooldown_s: float = SEEN_CONTAINMENT_COOLDOWN_S,
                  alert_cooldown_s: float = SEEN_ALERT_COOLDOWN_S,
                  ia_cooldown_s: float = SEEN_IA_COOLDOWN_S,
+                 ia_rescore_s: float = IA_RESCORE_S,
                  clock=None):
         # clock monotônico injetável (teste do _seen); produção: time.monotonic.
         self._clock = clock or time.monotonic
@@ -117,23 +130,70 @@ class Agent:
         self._stage_failures: dict[str, int] = {}    # etapa -> falhas consecutivas
         self._stage_next_try: dict[str, float] = {}  # etapa -> monotonic da próxima tentativa
         self._stage_backoff_base_s = STAGE_BACKOFF_BASE_S
+        # Métricas de duração por etapa (status/doctor leem via heartbeat):
+        # etapa -> {"last","total","max","n","fail"} em segundos.
+        self._perf: dict[str, dict] = {}
+        self._last_slow_warn = 0.0
+        # (pid, create_time) -> (chave material, score, instante, versão do modelo)
+        self.ia_rescore_s = max(0.0, float(ia_rescore_s))
+        self._ia_cache: dict[tuple, tuple] = {}
+        self._ia_cache_hits = 0
+        self._ia_cache_misses = 0
 
     # ---------------------------------------------------------------- etapas blindadas
     def _stage_due(self, name: str) -> bool:
         return time.monotonic() >= self._stage_next_try.get(name, 0.0)
 
+    # ---------------------------------------------------------------- métricas do ciclo
+    def _record_perf(self, name: str, seconds: float, ok: bool = True):
+        """Acumula a duração de uma etapa. É o que responde 'quanto custa o
+        ciclo nesta máquina' (revisão 27/12, item 13) em status/doctor."""
+        p = self._perf.setdefault(name, {"last": 0.0, "total": 0.0, "max": 0.0,
+                                         "n": 0, "fail": 0})
+        p["last"] = seconds
+        p["total"] += seconds
+        p["max"] = max(p["max"], seconds)
+        p["n"] += 1
+        if not ok:
+            p["fail"] += 1
+
+    def cycle_metrics(self) -> dict:
+        """Duração por etapa do ciclo, serializável (heartbeat/status/doctor).
+
+        ``stages``: última/média/máxima em ms, execuções e falhas por etapa.
+        Mais os contadores do cache da IA e, se houver monitor, os números da
+        varredura de ransomware. Compacto de propósito: vai no heartbeat, que
+        o painel lê com teto de tamanho."""
+        stages = {}
+        for name, p in sorted(self._perf.items(),
+                              key=lambda kv: kv[1]["last"], reverse=True)[:14]:
+            stages[name] = {"last_ms": round(p["last"] * 1000, 1),
+                            "avg_ms": round(p["total"] / p["n"] * 1000, 1) if p["n"] else 0.0,
+                            "max_ms": round(p["max"] * 1000, 1),
+                            "n": p["n"], "fail": p["fail"]}
+        out = {"stages": stages,
+               "ia_cache_hits": self._ia_cache_hits,
+               "ia_cache_misses": self._ia_cache_misses}
+        if self.ransom is not None and hasattr(self.ransom, "perf_stats"):
+            out["ransom"] = self.ransom.perf_stats()
+        return out
+
     def _run_stage(self, name: str, fn, default=None, backoff_cap_s: float = 300.0):
         """Roda uma etapa do ciclo sem deixar a exceção dela matar o agente.
 
         Só captura Exception: KeyboardInterrupt/SystemExit (Ctrl+C, parada do
-        serviço) propagam sempre. Em backoff, nem tenta e devolve `default`."""
+        serviço) propagam sempre. Em backoff, nem tenta e devolve `default`
+        (e não conta nas métricas: etapa pulada não custou nada)."""
         if not self._stage_due(name):
             return default
+        t0 = time.perf_counter()
         try:
             result = fn()
         except Exception as e:  # noqa: BLE001 - etapa quebrada não derruba o monitoramento
+            self._record_perf(name, time.perf_counter() - t0, ok=False)
             self._register_stage_failure(name, e, backoff_cap_s)
             return default
+        self._record_perf(name, time.perf_counter() - t0)
         self._register_stage_success(name)
         return result
 
@@ -190,8 +250,10 @@ class Agent:
         silêncio (o supervisor mataria o agente achando que ele morreu)."""
         hb = os.environ.get("ORCS_HEARTBEAT") or str(self.store.base / "heartbeat")
         tmp = hb + ".tmp"
+        # perf = métricas do ciclo anterior (coleta/ia/regras/...): é assim que
+        # status/doctor enxergam o custo sem falar com o processo do agente.
         Path(tmp).write_text(json.dumps({"pid": os.getpid(), "interval": interval,
-                                         "ts": time.time()}))
+                                         "ts": time.time(), "perf": self.cycle_metrics()}))
         os.replace(tmp, hb)
 
     def learn_once(self, max_per_name: int = LEARN_MAX_PER_NAME) -> int:
@@ -210,7 +272,7 @@ class Agent:
         procs = collector.snapshot_processes()
         allow = self.store.allowed()
         per_name: dict[str, int] = {}
-        inserted = 0
+        rows = []
         for p in procs:
             name = (p.name or "").lower()
             if per_name.get(name, 0) >= int(max_per_name):
@@ -225,10 +287,11 @@ class Agent:
                 continue
             if any(f.severity >= LEARN_EXCLUDE_SEVERITY for f in findings):
                 continue
-            self.store.add_baseline(p.name, features.vectorize(p))
+            rows.append((p.name, features.vectorize(p)))
             per_name[name] = per_name.get(name, 0) + 1
-            inserted += 1
-        return inserted
+        # Um commit só para o ciclo inteiro de aprendizado (antes: um fsync
+        # por processo). Contagem devolvida é a realmente inserida.
+        return self.store.add_baseline_many(rows)
 
     # ---------------------------------------------------------------- _seen com expiração
     @staticmethod
@@ -253,6 +316,54 @@ class Agent:
             for key in oldest[:len(self._seen) - SEEN_MAX_KEYS]:
                 del self._seen[key]
 
+    def _score_procs(self, procs):
+        """Pontua os processos com a IA, reusando score de quem não mudou
+        materialmente (ver IA_RESCORE_S). Devolve (scores, anomalies) na
+        ordem de ``procs``. Sem modelo, chama det.score como sempre (devolve
+        zeros) para a etapa continuar existindo nas métricas/falhas."""
+        X = features.matrix(procs)
+        if not self.det.model:
+            self._ia_cache.clear()
+            return self.det.score(X), [False] * len(procs)
+        now = self._clock()
+        version = self.det.version
+        scores: list[float] = [0.0] * len(procs)
+        need: list[int] = []
+        live = set()
+        for i, p in enumerate(procs):
+            create_time = getattr(p, "create_time", None)
+            if create_time is None:
+                need.append(i)      # sem identidade forte, não cacheia
+                continue
+            key = (p.pid, create_time)
+            live.add(key)
+            material = tuple(round(float(X[i][j]), 4) for j in _IA_MATERIAL_IDX)
+            hit = self._ia_cache.get(key)
+            if (hit is not None and hit[0] == material and hit[3] == version
+                    and now - hit[2] < self.ia_rescore_s):
+                scores[i] = hit[1]
+                self._ia_cache_hits += 1
+            else:
+                need.append(i)
+                self._ia_cache_misses += 1
+        if need:
+            fresh = self.det.score(X[need])
+            for i, s in zip(need, fresh):
+                scores[i] = float(s)
+                create_time = getattr(procs[i], "create_time", None)
+                if create_time is not None:
+                    material = tuple(round(float(X[i][j]), 4) for j in _IA_MATERIAL_IDX)
+                    self._ia_cache[(procs[i].pid, create_time)] = (
+                        material, float(s), now, version)
+        # Cache só de quem está vivo neste snapshot, com teto duro.
+        for key in list(self._ia_cache):
+            if key not in live:
+                del self._ia_cache[key]
+        if len(self._ia_cache) > IA_CACHE_MAX:
+            self._ia_cache.clear()
+        anomalies = [s < self.det.threshold for s in scores]
+        return scores, anomalies
+
     def scan_once(self) -> list[dict]:
         """Um ciclo de detecção, etapa por etapa: coleta, IA, regras, beacon e
         contenção falham isoladas — o que uma etapa quebrada perde, as outras
@@ -265,13 +376,8 @@ class Agent:
         procs, allow = collected
         self._prune_seen({(p.pid, getattr(p, "create_time", None)) for p in procs})
 
-        def _score():
-            X = features.matrix(procs)
-            scores = self.det.score(X)
-            anomalies = scores < self.det.threshold if self.det.model else [False] * len(procs)
-            return scores, anomalies
-
-        scored = self._run_stage("ia", _score, default=None, backoff_cap_s=300.0)
+        scored = self._run_stage("ia", lambda: self._score_procs(procs),
+                                 default=None, backoff_cap_s=300.0)
         if scored is None:      # IA quebrada: regras/beacon/contenção seguem sem ela
             scores, anomalies = [0.0] * len(procs), [False] * len(procs)
         else:
@@ -285,6 +391,7 @@ class Agent:
         rule_errors: list[Exception] = []
         ia_errors: list[Exception] = []
         ia_attempted = False
+        t_regras = time.perf_counter()
         for p, s, anom in zip(procs, scores, anomalies):
             if _is_allowed(p, allow):
                 continue
@@ -316,6 +423,8 @@ class Agent:
                                        "sev": 2, "pid": p.pid, "processo": p.name,
                                        "detalhe": f"score={s:.3f}"})
         if do_rules:
+            self._record_perf("regras", time.perf_counter() - t_regras,
+                              ok=not rule_errors)
             if rule_errors:
                 self._register_stage_failure("regras", rule_errors[0], backoff_cap_s=60.0,
                                              detail=f"{len(rule_errors)} processo(s) neste ciclo")
@@ -328,6 +437,7 @@ class Agent:
                 self._register_stage_success("alerta_ia")
 
         if self._stage_due("beacon"):
+            t_beacon = time.perf_counter()
             beacon_errors: list[Exception] = []
             try:
                 beacon_found = self.beacons.update(procs)
@@ -343,6 +453,8 @@ class Agent:
                         new_findings.append(f)
                 except Exception as e:  # noqa: BLE001
                     beacon_errors.append(e)
+            self._record_perf("beacon", time.perf_counter() - t_beacon,
+                              ok=not beacon_errors)
             if beacon_errors:
                 self._register_stage_failure("beacon", beacon_errors[0], backoff_cap_s=120.0)
             else:
@@ -354,10 +466,14 @@ class Agent:
             # Sem achados a contenção ainda roda (poda a janela de evidências),
             # mas sucesso vazio não zera o contador: decisão é esparsa e uma
             # contenção quebrada precisa acumular falhas até virar alerta.
+            t_cont = time.perf_counter()
             try:
                 self._contain(new_findings)
             except Exception as e:  # noqa: BLE001
+                self._record_perf("contencao", time.perf_counter() - t_cont, ok=False)
                 self._register_stage_failure("contencao", e, backoff_cap_s=120.0)
+            else:
+                self._record_perf("contencao", time.perf_counter() - t_cont)
         return alerts
 
     # ---------------------------------------------------------------- achados e contenção
@@ -623,4 +739,19 @@ class Agent:
                             inc["severidade"], inc["score"], "; ".join(inc["motivos"]),
                             [(s["name"], s["pid"]) for s in inc["suspeitos"]])
             self._run_stage("ciclo_housekeeping", self.housekeeping, backoff_cap_s=60.0)
+            # Ciclo mais lento que o intervalo = monitoramento atrasando em
+            # relação ao prometido. Avisa no log (no máximo a cada 5 min) com
+            # a etapa mais cara; o doctor mostra o mesmo a partir do heartbeat.
+            # O sono continua sendo `interval` inteiro: encurtá-lo para
+            # "compensar" só aumentaria a carga de uma máquina já lenta.
+            scan_s = self._perf.get("ciclo_scan", {}).get("last", 0.0)
+            if scan_s > interval and time.monotonic() - self._last_slow_warn > 300:
+                self._last_slow_warn = time.monotonic()
+                stages = self.cycle_metrics()["stages"]
+                slowest = max(stages.items(), key=lambda kv: kv[1]["last_ms"],
+                              default=("-", {"last_ms": 0}))
+                log.warning("ciclo de scan levou %.1fs (intervalo %.1fs); etapa mais "
+                            "cara: %s (%.0f ms). Considere aumentar --interval ou "
+                            "reduzir pastas vigiadas.", scan_s, interval,
+                            slowest[0], slowest[1]["last_ms"])
             time.sleep(interval)

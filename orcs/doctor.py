@@ -37,6 +37,60 @@ def _admin() -> bool:
     return is_admin()
 
 
+def _performance_check(hb: Path) -> Check | None:
+    """Custo do ciclo a partir das métricas que o agente grava no heartbeat
+    (agent.cycle_metrics). Sem métricas (agente antigo) devolve None: o check
+    'Agente' já cobre o sinal de vida, e inventar número seria desonesto.
+    Heartbeat é arquivo local, mas mesmo assim tudo é validado/limitado —
+    valor absurdo não vira mensagem absurda."""
+    import json
+    import math
+    try:
+        if hb.stat().st_size > 65536:
+            return None
+        data = json.loads(hb.read_text(encoding="utf-8"))
+        perf = data.get("perf") if isinstance(data, dict) else None
+        stages = perf.get("stages") if isinstance(perf, dict) else None
+        if not isinstance(stages, dict) or not stages:
+            return None
+        interval = data.get("interval")
+        interval = float(interval) if isinstance(interval, (int, float)) \
+            and not isinstance(interval, bool) and math.isfinite(interval) \
+            and 0 < interval <= 3600 else 5.0
+
+        def last_ms(name):
+            v = stages.get(name)
+            ms = v.get("last_ms") if isinstance(v, dict) else None
+            if isinstance(ms, (int, float)) and not isinstance(ms, bool) \
+                    and math.isfinite(ms) and 0 <= ms <= 3_600_000:
+                return float(ms)
+            return None
+
+        parts = []
+        for name in ("coleta", "ia", "regras", "beacon", "contencao",
+                     "ciclo_ransomware", "ciclo_housekeeping"):
+            ms = last_ms(name)
+            if ms is not None:
+                parts.append(f"{name} {ms:.0f} ms")
+        cycle_ms = last_ms("ciclo_scan")
+        ransom = perf.get("ransom") if isinstance(perf, dict) else None
+        if isinstance(ransom, dict) and isinstance(ransom.get("scan_interval_s"), (int, float)) \
+                and ransom["scan_interval_s"] > 0:
+            parts.append(f"varredura de arquivos espaçada p/ "
+                         f"{float(ransom['scan_interval_s']):.0f}s (canários a cada poll)")
+        detail = "; ".join(parts) if parts else "sem etapas medidas ainda"
+        if cycle_ms is not None and cycle_ms > interval * 1000:
+            return Check("Performance", WARN,
+                         f"ciclo de scan levou {cycle_ms / 1000:.1f}s, mais que o "
+                         f"intervalo de {interval:.0f}s ({detail})",
+                         "aumente --interval ou reduza as pastas vigiadas")
+        total = f"ciclo ~{cycle_ms:.0f} ms de {interval * 1000:.0f} ms do intervalo; " \
+            if cycle_ms is not None else ""
+        return Check("Performance", OK, total + detail)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 # ---------------------------------------------------------------- doctor
 def run_doctor(home, root=None, now: float | None = None) -> list[Check]:
     from . import integrity, modelstore
@@ -136,13 +190,22 @@ def run_doctor(home, root=None, now: float | None = None) -> list[Check]:
 
     try:
         import sqlite3
-        db = sqlite3.connect(f"file:{home / 'orcs.db'}?mode=ro", uri=True)
+        from .store import readonly_uri
+        # readonly_uri: mode=ro puro criaria -wal/-shm num banco WAL, e o
+        # doctor promete não escrever nada (ver store.readonly_uri).
+        db = sqlite3.connect(readonly_uri(home / "orcs.db"), uri=True)
         n = db.execute("SELECT COUNT(*) FROM baseline").fetchone()[0]
+        journal = db.execute("PRAGMA journal_mode").fetchone()[0]
         db.close()
         if n >= 500:
             add("Aprendizado", OK, f"{n} amostras do comportamento normal")
         else:
             add("Aprendizado", WARN, f"só {n} amostras do normal (poucas para a IA)", "rode: learn --minutes 10")
+        if str(journal).lower() == "wal":
+            add("Banco", OK, "SQLite em WAL (painel/doctor leem sem bloquear o agente)")
+        else:
+            add("Banco", WARN, f"SQLite em modo {journal}: leituras podem bloquear o agente",
+                "rode o agente uma vez para migrar o banco para WAL")
     except Exception:  # noqa: BLE001
         add("Aprendizado", WARN, "sem banco de dados ainda", "rode: learn")
 
@@ -166,6 +229,9 @@ def run_doctor(home, root=None, now: float | None = None) -> list[Check]:
             add("Agente", FAIL, f"parou há {int(age)} s", "reinicie o agente ou o serviço")
         else:
             add("Agente", OK, f"ativo (sinal há {int(age)} s)")
+        perf_check = _performance_check(hb)
+        if perf_check is not None:
+            out.append(perf_check)
     try:
         from . import service
         st = service.status()

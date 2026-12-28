@@ -76,16 +76,82 @@ def _conns_by_pid() -> dict | None:
     return out
 
 
-def _add_shared_sockets(by_pid: dict, allc) -> None:
+# Cache dos sockets abertos por processo (revisão 27/12, item 13): readlink em
+# TODOS os fds de TODOS os pids a cada ciclo era o custo dominante da coleta.
+# O mtime de /proc/<pid>/fd NÃO muda quando um fd abre/fecha (verificado no
+# kernel), então a validação é: identidade (pid, starttime de /proc/<pid>/stat)
+# + conjunto de números de fd (scandir, sem readlink) inalterado. Se os dois
+# batem, os links socket:[...] guardados são reusados. Janela residual: um fd
+# fechado e reaberto como OUTRO socket com o mesmo número, entre dois ciclos e
+# sem mudar o conjunto, só é percebido no refresh forçado (60s) — e só afeta a
+# atribuição COMPARTILHADA (outros donos do socket); o dono que o psutil
+# reporta é sempre fresco, a cada ciclo, sem cache.
+FD_CACHE_REFRESH_S = 60.0
+FD_CACHE_MAX_PIDS = 8192
+# pid -> (starttime, frozenset(nomes de fd), tuple(links socket), monotonic)
+_FD_CACHE: dict = {}
+LAST_FD_STATS = {"pids": 0, "cached_pids": 0, "scanned_pids": 0, "readlinks": 0}
+
+
+def _proc_starttime(proc_root: str, pid: int):
+    """Campo 22 de /proc/<pid>/stat (início do processo): distingue PID
+    reaproveitado. None se ilegível (aí não cacheia: varre sempre)."""
+    try:
+        with open(f"{proc_root}/{pid}/stat", "rb") as f:
+            raw = f.read()
+        return raw.rsplit(b")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def _socket_links_of(proc_root: str, pid: int, stats: dict, now: float) -> tuple:
+    """Links ``socket:[...]`` abertos pelo pid, com cache validado (ver acima)."""
+    fd_dir = f"{proc_root}/{pid}/fd"
+    try:
+        with os.scandir(fd_dir) as it:
+            names = [e.name for e in it]
+    except OSError:
+        _FD_CACHE.pop(pid, None)
+        return ()
+    start = _proc_starttime(proc_root, pid)
+    name_set = frozenset(names)
+    if start is not None:
+        hit = _FD_CACHE.get(pid)
+        if (hit is not None and hit[0] == start and hit[1] == name_set
+                and now - hit[3] < FD_CACHE_REFRESH_S):
+            stats["cached_pids"] += 1
+            return hit[2]
+    stats["scanned_pids"] += 1
+    links = []
+    for name in names:
+        try:
+            link = os.readlink(f"{fd_dir}/{name}")
+        except OSError:
+            continue
+        stats["readlinks"] += 1
+        if link.startswith("socket:["):
+            links.append(link)
+    links = tuple(links)
+    if start is not None:
+        if len(_FD_CACHE) >= FD_CACHE_MAX_PIDS:
+            _FD_CACHE.clear()       # teto duro: recomeça em vez de crescer sem limite
+        _FD_CACHE[pid] = (start, name_set, links, now)
+    return links
+
+
+def _add_shared_sockets(by_pid: dict, allc, proc_root: str = "/proc",
+                        now: float | None = None) -> None:
     """O psutil atribui cada socket a UM só processo. Mas um socket herdado é de todos que o seguram
     (num shell reverso, bash e os filhos dele): o dono que importa pode ser qualquer um. Aqui o
-    socket passa a constar para TODOS os processos que o têm aberto (Linux, lendo /proc/*/fd)."""
+    socket passa a constar para TODOS os processos que o têm aberto (Linux, lendo /proc/*/fd,
+    com o cache de _socket_links_of para não reler todos os fds a cada ciclo)."""
+    now = time.monotonic() if now is None else now
     wanted: dict = {}
     for c in allc:
         if c.pid is None or c.fd is None or c.fd < 0:
             continue
         try:
-            link = os.readlink(f"/proc/{c.pid}/fd/{c.fd}")
+            link = os.readlink(f"{proc_root}/{c.pid}/fd/{c.fd}")
         except OSError:
             continue
         if link.startswith("socket:["):
@@ -93,25 +159,22 @@ def _add_shared_sockets(by_pid: dict, allc) -> None:
     if not wanted:
         return
     try:
-        pids = [int(n) for n in os.listdir("/proc") if n.isdigit()]
+        pids = [int(n) for n in os.listdir(proc_root) if n.isdigit()]
     except OSError:
         return
+    stats = {"pids": len(pids), "cached_pids": 0, "scanned_pids": 0, "readlinks": 0}
+    live = set(pids)
     for pid in pids:
-        try:
-            fds = os.scandir(f"/proc/{pid}/fd")
-        except OSError:
-            continue
-        with fds:
-            for e in fds:
-                try:
-                    link = os.readlink(e.path)
-                except OSError:
-                    continue
-                c = wanted.get(link)
-                if c is not None and c.pid != pid:
-                    lst = by_pid.setdefault(pid, [])
-                    if not any(x is c for x in lst):
-                        lst.append(c)
+        for link in _socket_links_of(proc_root, pid, stats, now):
+            c = wanted.get(link)
+            if c is not None and c.pid != pid:
+                lst = by_pid.setdefault(pid, [])
+                if not any(x is c for x in lst):
+                    lst.append(c)
+    for pid in list(_FD_CACHE):     # processo morto não fica no cache
+        if pid not in live:
+            del _FD_CACHE[pid]
+    LAST_FD_STATS.update(stats)
 
 
 def _conns_of(p, by_pid):

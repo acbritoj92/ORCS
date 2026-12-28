@@ -33,6 +33,14 @@ from .signing import (KeyRing, SignatureError, atomic_write, b64d, b64e, model_m
 
 MAX_MODEL_BYTES = 256 * 1024 * 1024
 
+# Abaixo disto, pontuar com n_jobs=-1 custa mais em coordenação do joblib
+# (pool de threads a cada ciclo de 5s) do que a floresta em si: a matriz do
+# ciclo tem centenas de linhas. Matriz grande (validação do updater, que usa
+# o modelo candidato direto) continua paralela. Só muda o objeto em memória;
+# o modelo assinado em disco não é tocado, e o resultado é idêntico
+# (decision_function é determinístico para a floresta já treinada).
+SCORE_SINGLE_THREAD_MAX_ROWS = 2000
+
 
 class Detector:
     def __init__(self, models_dir, keyring: KeyRing | None = None):
@@ -186,9 +194,24 @@ class Detector:
         threshold = float(np.percentile(scores, 1.0))
         return model, threshold
 
+    def _forest(self):
+        """A IsolationForest dentro do pipeline (ou o próprio modelo, se for
+        uma floresta solta). None se a estrutura for outra — aí não mexe."""
+        steps = getattr(self.model, "steps", None)
+        est = steps[-1][1] if steps else self.model
+        return est if hasattr(est, "n_jobs") and hasattr(est, "estimators_") else None
+
     def score(self, X: np.ndarray) -> np.ndarray:
         if self.model is None or len(X) == 0:
             return np.zeros(len(X))
+        forest = self._forest()
+        if forest is not None:
+            # n_jobs original guardado NA floresta: trocar de modelo
+            # (activate/rollback) não herda o ajuste do modelo anterior.
+            if not hasattr(forest, "_orcs_n_jobs"):
+                forest._orcs_n_jobs = forest.n_jobs
+            forest.n_jobs = (1 if len(X) < SCORE_SINGLE_THREAD_MAX_ROWS
+                             else forest._orcs_n_jobs)
         return self.model.decision_function(X)
 
     def is_anomaly(self, X: np.ndarray) -> np.ndarray:

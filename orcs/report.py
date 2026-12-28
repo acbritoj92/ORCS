@@ -18,7 +18,8 @@ import json
 import sqlite3
 import time
 from pathlib import Path
-from urllib.parse import quote
+
+from .store import readonly_uri
 
 SEVERE = 4                    # gravidade >= 4 conta como "relevante"
 MIN_DAYS = 14.0               # tempo mínimo observado antes de ligar respostas automáticas
@@ -34,7 +35,8 @@ def _open_ro(home: Path):
     path = Path(home) / "orcs.db"
     if not path.is_file():
         return None
-    db = sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=2, isolation_level=None)
+    # readonly_uri: mode=ro puro criaria -wal/-shm num banco WAL (ver store).
+    db = sqlite3.connect(readonly_uri(path), uri=True, timeout=2, isolation_level=None)
     db.execute("PRAGMA query_only=ON")
     return db
 

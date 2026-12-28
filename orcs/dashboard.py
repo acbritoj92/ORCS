@@ -17,12 +17,12 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from urllib.parse import quote
 
 from . import integrity, ipblock, modelstore
 from .audit import AuditLog
 from .isolation import NetworkIsolator
 from .signing import KeyRing, SignatureError
+from .store import readonly_uri
 
 MAX_ALERTS = 100
 MAX_ACTIONS = 50
@@ -120,7 +120,9 @@ class Panel:
         path = self.home / "orcs.db"
         if not path.is_file():
             return []
-        db = sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=2, isolation_level=None)
+        # readonly_uri: mode=ro puro criaria -wal/-shm num banco WAL, e o
+        # painel promete nunca escrever/criar arquivo (ver store.readonly_uri).
+        db = sqlite3.connect(readonly_uri(path), uri=True, timeout=2, isolation_level=None)
         try:
             db.execute("PRAGMA query_only=ON")
             db.row_factory = sqlite3.Row
