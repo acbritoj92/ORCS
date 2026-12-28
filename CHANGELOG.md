@@ -5,6 +5,33 @@ O formato segue, de forma simplificada, o [Keep a Changelog](https://keepachange
 as versões seguem [SemVer](https://semver.org/lang/pt-BR/) na medida do possível para um
 projeto experimental.
 
+## [0.10.0] - 2026-12-28
+
+### Adicionado
+
+- **Análise local de URL/e-mail suspeito** (`orcs phishing URL`, `--eml arquivo.eml`,
+  `--texto` pela entrada padrão): heurísticas explicáveis em pt-BR, cada sinal com
+  pontos e descrição, veredito provável legítimo/suspeito/provavelmente phishing e
+  códigos de saída 0/1/2 para scripts. **Nenhuma requisição de rede**: sem feed externo,
+  o link nunca é acessado e anexo nunca é executado nem extraído.
+  - URL: punycode/homógrafo (alfabetos misturados), typosquatting de marcas conhecidas
+    (bancos/serviços BR e globais, distância de edição com transposição), marca
+    disfarçada (leet/homógrafo), marca em domínio alheio ou só no subdomínio, IP
+    (inclusive ofuscado) no lugar de domínio, `@` na URL, encurtadores, TLD
+    barato/grátis, subdomínios/hífens/dígitos excessivos, URL muito longa, esquema
+    não-HTTPS e porta estranha. Domínios oficiais das marcas e provedores grandes
+    conhecidos não disparam sinal de imitação.
+  - E-mail (`.eml` ou texto colado): remetente que se apresenta como marca mas vem de
+    outro domínio, domínio do remetente analisado, `Reply-To`/`Return-Path`
+    divergentes, SPF/DKIM/DMARC com falha no `Authentication-Results`, texto do link
+    divergindo do destino, urgência/ameaça, pedido de senha/código/dados bancários e
+    anexo executável, com macro, compactado ou dupla extensão.
+  - `--json` para saída estruturada e `--registrar` para gravar suspeito/phishing como
+    alerta no banco (sem features, nunca entra no treino; só host/veredito/sinais, sem
+    texto do e-mail nem URL inteira). A contenção existente não muda.
+  - Limite honesto: heurística local pode errar nos dois sentidos; não substitui filtro
+    de e-mail/antivírus e não vigia caixa de entrada nem navegador em tempo real.
+
 ## [0.9.1] - 2026-12-28
 
 Correções a partir da **primeira validação em Windows real** (runner do GitHub Actions,

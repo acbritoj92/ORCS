@@ -10,8 +10,10 @@ pastas contra criptografia em massa e, quando a evidência é forte, pode suspen
 suspeito e conter a rede — sempre com prazo e restauração automática. Por padrão ele instala
 em **modo observação: só alerta**, sem suspender nem isolar nada.
 
-O que ele **não** é: não é antivírus comercial, não analisa e-mail, links nem navegador
-(não é anti-phishing no sentido clássico) e não substitui backup. O caminho testado de
+O que ele **não** é: não é antivírus comercial e não substitui backup. Tem um comando de
+análise local de URL/e-mail suspeito sob demanda (`orcs phishing`, veja abaixo), mas não
+monitora caixa de entrada nem navegador em tempo real — não é anti-phishing no sentido
+clássico. O caminho testado de
 verdade é o Linux; no Windows há validação automatizada do instalador e do isolamento
 num runner real do GitHub Actions (não substitui máquina de usuário comum) e no macOS o
 isolamento ainda não foi validado em máquina real — leia [Limitações](#limitações-leia-antes-de-confiar) antes de confiar.
@@ -75,6 +77,10 @@ sudo python -m orcs run --auto-respond --auto-isolate --net-defense max
                                                # defesa de rede no modo máximo (veja abaixo)
 python -m orcs block 203.0.113.9 --timeout 600     # bloqueia só esse IP (--dry-run ensaia)
 python -m orcs blocks | unblock [IP...]            # lista / remove bloqueios
+
+python -m orcs phishing https://exemplo.com/login  # analisa URL suspeita (sem acessar)
+python -m orcs phishing --eml suspeito.eml         # analisa arquivo .eml
+python -m orcs phishing --texto                    # lê texto colado (Ctrl+D encerra)
 ```
 
 Dados ficam em `~/.orcs/` (ou em `$ORCS_HOME`), com permissão 0700.
@@ -306,6 +312,41 @@ baseline: períodos de aprendizado — excluindo quem disparou regra grave duran
 > Baseline e modelo de versões antigas são recusados/ignorados em vez de pontuar errado em
 > silêncio: após atualizar, rode `learn` de novo para reaprender o normal.
 
+## Análise de URL/e-mail suspeito (`orcs phishing`)
+
+Recebeu um link ou e-mail estranho? Analise **antes** de clicar:
+
+```
+python -m orcs phishing https://secure.itau-seguro.xyz/login
+python -m orcs phishing --eml suspeito.eml
+python -m orcs phishing --texto        # cola o texto da mensagem, Ctrl+D encerra
+```
+
+A análise é **100% local**: nenhuma requisição de rede, nenhum feed externo, nenhum dado
+sai da máquina. O link nunca é acessado e anexo nunca é executado nem extraído — só o
+texto da URL/e-mail e o nome dos anexos são olhados. São heurísticas explicáveis, cada
+uma com pontos e descrição: punycode/homógrafo (letra cirílica imitando latina),
+typosquatting de marcas conhecidas (bancos/serviços BR e globais, distância de edição),
+marca dentro de domínio alheio ou só no subdomínio, IP no lugar de domínio, `@` na URL,
+encurtador, TLD barato/grátis, subdomínios/hífens/dígitos excessivos, URL muito longa,
+sem HTTPS e porta estranha. No e-mail, também: remetente que se apresenta como uma marca
+mas vem de outro domínio, `Reply-To` divergente, autenticação (SPF/DKIM/DMARC) que
+falhou, texto do link mostrando um domínio e apontando para outro, urgência/ameaça,
+pedido de senha/código/dados bancários e anexo executável, com macro ou dupla extensão.
+
+O veredito é a soma dos pontos: **provavelmente legítimo** (sai com código 0),
+**suspeito** ou **provavelmente phishing** (código 1; uso errado sai com 2, o que serve
+para scripts). `--json` dá a saída estruturada e `--registrar` grava suspeito/phishing
+como alerta no banco do ORCS (só host, veredito e sinais — sem o texto do e-mail nem a
+URL inteira).
+
+**Honestamente:** é heurística, não verdade. Sem feed de reputação e sem consultar nada
+fora, ela pode errar nos dois sentidos — domínio novo e legítimo pode parecer suspeito
+(encurtador e punycode legítimos já nascem "suspeitos", porque escondem o destino), e
+phishing bem feito, em domínio limpo, pode passar. Não substitui o filtro de e-mail do
+seu provedor, antivírus nem conferir o domínio antes de digitar senha. Na dúvida, não
+clique: abra o site/app oficial por conta própria.
+
 ## Limitações (leia antes de confiar)
 
 - **Não substitui backup.** O monitor consulta as pastas a cada ciclo do agente: parte dos
@@ -331,6 +372,8 @@ baseline: períodos de aprendizado — excluindo quem disparou regra grave duran
   perceber. Na política `stop`, adulterar o código também *desliga* o agente: é o preço de nunca
   executar código suspeito.
 - Treinado só no seu próprio "normal"; não vem com dados de ataques reais.
+- O `orcs phishing` é heurística local sob demanda: sem feed externo, erra nos dois
+  sentidos e não vigia caixa de entrada nem navegador. Não substitui filtro de e-mail.
 
 ## Diagnóstico, notificações e manutenção
 

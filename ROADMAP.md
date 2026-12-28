@@ -47,8 +47,10 @@ grande parte, ela virando trabalho.
       **não substitui backup**, e isso não muda.
 - [ ] Auto-atualização do próprio software, assinada e com volta atrás — hoje só o modelo se
       atualiza.
-- [ ] Módulo anti-phishing de verdade (análise de URL/domínio) só depois que o pacote acima
-      estiver fechado. Até lá, o ORCS **não** é anti-phishing e não se anuncia assim.
+- [x] Análise local de URL/e-mail suspeito sob demanda (`orcs phishing`, v0.10.0):
+      heurísticas explicáveis, sem rede e sem feed externo. Não é proteção em tempo real
+      de caixa de entrada/navegador, e o ORCS continua sem se anunciar como anti-phishing
+      no sentido clássico.
 
 ## Fora de escopo (por decisão, não por esquecimento)
 

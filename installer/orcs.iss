@@ -1,6 +1,6 @@
 ; Instalador do ORCS para Windows (Inno Setup 6). Gerado pelo GitHub Actions.
 ; Leva o Python junto: quem instala não precisa ter Python.
-#define AppVer "0.9.1"
+#define AppVer "0.10.0"
 
 [Setup]
 AppId={{6B1D3E52-0C1A-4B7E-9A39-5F0C0A1E5001}
