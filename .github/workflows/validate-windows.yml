@@ -1,0 +1,68 @@
+name: Validar instalador no Windows
+
+# Roda o instalador publicado num Windows real (runner windows-latest):
+# instala silencioso, doctor/selftest, bloqueio de IP, isolamento curto com
+# restore manual e automatico, desinstala e confere a limpeza.
+# Ver docs/validacao-windows.md para o que isto prova e o que nao prova.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da release a validar"
+        required: true
+        default: "v0.9.0"
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  validar-windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Baixar instalador da release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag) { $tag = $env:GITHUB_REF_NAME }
+          Write-Host "Validando release $tag"
+          New-Item -ItemType Directory -Force validacao | Out-Null
+          # Em push de tag a release pode ainda estar sendo criada pelo
+          # workflow de build: tenta por ate 10 minutos.
+          $deadline = (Get-Date).AddMinutes(10)
+          while ($true) {
+            gh release download $tag --pattern "*.exe" --pattern "SHA256SUMS.txt" `
+              --dir validacao --clobber
+            if ($LASTEXITCODE -eq 0) { break }
+            if ((Get-Date) -gt $deadline) { exit 1 }
+            Write-Host "Release/asset ainda nao disponivel; aguardando 30 s..."
+            Start-Sleep -Seconds 30
+          }
+          Get-ChildItem validacao
+
+      - name: Rodar validacao (instala, isola, restaura, desinstala)
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem validacao\*.exe | Select-Object -First 1
+          if (-not $installer) { Write-Error "nenhum .exe baixado"; exit 1 }
+          & installer\validacao-windows.ps1 -InstallerPath $installer.FullName `
+            -LogPath validacao\validacao-windows.log
+          exit $LASTEXITCODE
+
+      - name: Guardar log da validacao
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validacao-windows-log
+          path: |
+            validacao/validacao-windows.log
+            validacao/orcs-install.log
+          if-no-files-found: warn
