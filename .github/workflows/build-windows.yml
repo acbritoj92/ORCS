@@ -66,13 +66,26 @@ jobs:
             dist/ORCS-Setup.exe
           if-no-files-found: error
 
-      - name: Publicar a versão de teste (página de download com explicação)
+      - name: Publicar release (somente em tag vX.Y.Z)
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "teste-$env:GITHUB_RUN_NUMBER"
-          gh release create $tag dist/ORCS-Setup.exe `
-            --title "ORCS - versão de teste $env:GITHUB_RUN_NUMBER" `
-            --notes "Instalador do ORCS para Windows." --latest
+          $ErrorActionPreference = 'Stop'
+          $hash = (Get-FileHash dist/ORCS-Setup.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  ORCS-Setup.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          $tag = $env:GITHUB_REF_NAME
+          $notes = @"
+          ORCS $tag - agente experimental de deteccao comportamental, monitor de ransomware e contencao de rede.
+
+          - Instalacao padrao em modo observacao: so alerta, nao suspende nem isola.
+          - Nao e antivirus comercial, nao analisa e-mail/links e nao substitui backup.
+          - Isolamento de rede no Windows ainda nao foi validado em maquina real; use por sua conta e risco.
+          - Instalador sem assinatura de codigo: o SmartScreen pode avisar.
+          - Confira o SHA256 em SHA256SUMS.txt antes de instalar.
+          - Veja o CHANGELOG.md para o que mudou.
+          "@
+          gh release create $tag dist/ORCS-Setup.exe dist/SHA256SUMS.txt `
+            --title "ORCS $tag" --notes $notes --verify-tag
           if ($LASTEXITCODE -ne 0) { exit 1 }
