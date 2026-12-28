@@ -1,5 +1,12 @@
-psutil>=5.9
-scikit-learn>=1.3
-numpy>=1.24
-joblib>=1.3
-cryptography>=41
+# Faixas seguras: piso = versão mínima testada; teto = próximo major (que pode
+# quebrar API). Revisar os tetos a cada release do ORCS, não deixar apodrecer.
+# Sem lockfile com hashes: o ORCS roda em Linux/macOS/Windows e vários Pythons,
+# e hash de wheel é por plataforma/versão — um lock único ou excluiria plataformas
+# ou viraria uma matriz ilegível. As faixas abaixo + CI são a trava atual; se um
+# dia houver um alvo único de distribuição, aí sim gerar lock com hashes dele.
+# (Manter em sincronia com [project] dependencies do pyproject.toml.)
+psutil>=5.9,<8
+scikit-learn>=1.3,<2
+numpy>=1.24,<3
+joblib>=1.3,<2
+cryptography>=41,<52

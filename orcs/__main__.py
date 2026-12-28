@@ -1,9 +1,28 @@
-"""CLI: python -m orcs <comando>"""
+"""CLI: python -m orcs <comando>
+
+Códigos de saída (contrato para scripts e para quem chama):
+  0    deu certo (inclui resultados válidos como "modelo não atualizado: baseline
+       insuficiente" — a tentativa foi feita, o portão de qualidade decidiu);
+  1    falha: comando não conseguiu fazer o que foi pedido (alerta não encontrado,
+       FALHOU do firewall/serviço, estado corrompido, sem versão para rollback...);
+  2    uso errado (argparse: opção desconhecida, valor fora da faixa);
+  130  cancelado pelo usuário na confirmação (ou Ctrl+C).
+Nenhuma falha retorna 0.
+
+Pasta de estado (--home): vale em TODOS os comandos, antes ou depois do comando
+(``orcs --home X status`` ou ``orcs status --home X``). Sem --home, a ordem é:
+$ORCS_HOME > pasta do serviço instalado, se ela já tem estado (é onde o serviço
+grava: ProgramData no Windows, /var/lib/orcs no Linux — sem isto o painel/CLI
+abriam vazios olhando ~/.orcs) > ~/.orcs.
+"""
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import logging
 import os
+import secrets
 import sys
 import time
 
@@ -11,12 +30,194 @@ from pathlib import Path
 
 from . import isolation, response
 
+EXIT_OK, EXIT_FAIL, EXIT_CANCEL = 0, 1, 130
+_HOME_HELP = "pasta de estado (padrão: $ORCS_HOME, pasta do serviço instalado ou ~/.orcs)"
 
-def _light_commands(args):
+
+def resolve_home(explicit=None, *, env=None, service_home=None, user_home=None) -> Path:
+    """A pasta de estado que CLI, painel e serviço enxergam — uma só.
+
+    ``service_home``/``user_home`` são injetáveis para teste; em produção a pasta
+    do serviço só é escolhida se já contém estado (orcs.db/audit.log/keys), para
+    uma instalação de desenvolvimento sem serviço continuar usando ~/.orcs.
+    """
+    if explicit:
+        return Path(explicit).expanduser()
+    env = os.environ if env is None else env
+    if env.get("ORCS_HOME"):
+        return Path(env["ORCS_HOME"]).expanduser()
+    if service_home is None:
+        try:
+            from . import service
+            service_home = service.default_home(isolation.detect_platform())
+        except Exception:  # noqa: BLE001 - sem serviço, cai para a pasta do usuário
+            service_home = None
+    if service_home:
+        svc = Path(service_home)
+        if any((svc / marker).exists() for marker in ("orcs.db", "audit.log", "keys")):
+            return svc
+    return Path(user_home).expanduser() if user_home else Path.home() / ".orcs"
+
+
+# ------------------------------------------------------------------ validação
+def _float_range(lo: float, hi: float, nome: str):
+    def parse(v: str) -> float:
+        try:
+            x = float(v)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{nome}: {v!r} não é um número") from None
+        if not lo <= x <= hi:
+            raise argparse.ArgumentTypeError(f"{nome} deve estar entre {lo} e {hi} (veio {x})")
+        return x
+    return parse
+
+
+def _int_range(lo: int, hi: int, nome: str):
+    def parse(v: str) -> int:
+        try:
+            x = int(v)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{nome}: {v!r} não é um inteiro") from None
+        if not lo <= x <= hi:
+            raise argparse.ArgumentTypeError(f"{nome} deve estar entre {lo} e {hi} (veio {x})")
+        return x
+    return parse
+
+
+_interval = _float_range(0.5, 3600, "--interval")        # 0 = loop ocupado queimando CPU
+_timeout = _int_range(30, 86400, "--timeout")            # mesmo limite do isolamento/bloqueio
+
+
+# ------------------------------------------------------------------ canários
+def _canary_reset(home: Path, only_paths=(), yes: bool = False,
+                  input_fn=input, out=print) -> int:
+    """Recria/restaura arquivos-isca apagados ou alterados (reset manual do dono).
+
+    Sem isto, canário apagado alerta em todo restart para sempre (o deploy nunca
+    recria um canário conhecido, de propósito: não apagar evidência sozinho).
+    Aqui quem manda é o dono, com confirmação: o conteúdo original é regerado
+    (mesmo nome = mesmos bytes) e o hash no canaries.json é atualizado. Só mexe
+    em caminhos registrados no estado; symlink é recusado, nunca seguido.
+    """
+    state_file = home / "canaries.json"
+    if not state_file.exists():
+        out(f"FALHOU: nenhum canário registrado em {state_file} "
+            "(o agente já rodou com --watch nesta pasta de estado?)")
+        return EXIT_FAIL
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("estado não é um objeto JSON")
+        canaries = data.get("canaries") if ("canaries" in data or "names" in data) else data
+        if not isinstance(canaries, dict) or not canaries:
+            raise ValueError("estado sem canários")
+    except (OSError, ValueError) as e:
+        out(f"FALHOU: estado de canários ilegível ({e}); nada foi alterado")
+        return EXIT_FAIL
+
+    wanted = {str(Path(p).expanduser().resolve()) for p in only_paths}
+    broken = []          # (caminho, motivo)
+    for path, digest in sorted(canaries.items()):
+        p = Path(path)
+        if wanted and str(p.parent.resolve() / p.name) not in wanted \
+                and str(p.parent.resolve()) not in wanted:
+            continue
+        if p.is_symlink():
+            broken.append((p, "é um link simbólico (recuso seguir)"))
+        elif not p.exists():
+            broken.append((p, "apagado"))
+        elif not p.is_file():
+            broken.append((p, "não é um arquivo comum (recuso mexer)"))
+        elif hashlib.sha256(p.read_bytes()).hexdigest() != digest:
+            broken.append((p, "alterado"))
+    if wanted and not broken and not any(
+            str(Path(pth).parent.resolve()) in wanted
+            or str(Path(pth).parent.resolve() / Path(pth).name) in wanted
+            for pth in canaries):
+        out("FALHOU: nenhum canário registrado nos caminhos pedidos")
+        return EXIT_FAIL
+    if not broken:
+        out("OK: todos os arquivos-isca estão íntegros; nada a resetar")
+        return EXIT_OK
+    for p, why in broken:
+        out(f"  {why}: {p}")
+    if not yes:
+        out("Resetar recria/restaura o conteúdo original da isca e para o alerta "
+            "repetido. Se você não sabe por que ela mudou, investigue antes.")
+        if input_fn("Resetar agora? Digite 'sim': ").strip().lower() != "sim":
+            out("cancelado")
+            return EXIT_CANCEL
+
+    from .ransom import _canary_bytes   # mesmo conteúdo que o deploy geraria
+    restored, failed = [], []
+    for p, why in broken:
+        if "recuso" in why:
+            failed.append(p)
+            continue
+        if not p.parent.is_dir():
+            out(f"FALHOU: a pasta vigiada não existe mais: {p.parent}")
+            failed.append(p)
+            continue
+        content = _canary_bytes(p.name)
+        try:
+            if why == "apagado":
+                fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(content)
+                    f.flush()
+                    os.fsync(f.fileno())
+            else:                       # alterado: troca atômica, sem seguir link
+                tmp = p.parent / f".orcs-canary-{secrets.token_hex(4)}.tmp"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(content)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp, p)
+                finally:
+                    tmp.unlink(missing_ok=True)
+        except OSError as e:
+            out(f"FALHOU: não consegui restaurar {p}: {e}")
+            failed.append(p)
+            continue
+        canaries[str(p)] = hashlib.sha256(content).hexdigest()
+        restored.append(p)
+        out(f"OK: isca restaurada: {p}")
+
+    if restored:                        # grava o estado atualizado, atomicamente
+        payload = json.dumps(data, ensure_ascii=False, sort_keys=True)
+        tmp = home / f".canaries.json.tmp-{os.getpid()}-{secrets.token_hex(4)}"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, state_file)
+        except OSError as e:
+            out(f"FALHOU: iscas restauradas, mas não gravei {state_file}: {e}")
+            return EXIT_FAIL
+        finally:
+            tmp.unlink(missing_ok=True)
+        try:                            # reset é ato do dono: fica na auditoria
+            from .audit import AuditLog
+            AuditLog(home).append("canary_reset",
+                                  restored=[str(p) for p in restored],
+                                  failed=[str(p) for p in failed])
+        except Exception:  # noqa: BLE001 - auditoria não desfaz o reset já feito
+            out("aviso: não consegui registrar o reset na auditoria")
+    return EXIT_FAIL if failed else EXIT_OK
+
+
+# ------------------------------------------------------------------ comandos leves
+def _light_commands(args) -> int:
     """Comandos que não precisam do agente completo (nem do scikit-learn)."""
-    from .store import DEFAULT_DIR
     root = Path(__file__).resolve().parent.parent
-    home = Path(getattr(args, "home", None) or DEFAULT_DIR)
+    home = resolve_home(getattr(args, "home", None))
+
+    if args.cmd == "canary-reset":
+        return _canary_reset(home, only_paths=args.paths, yes=args.yes)
 
     if args.cmd == "keys":
         from .signing import KeyRing
@@ -32,23 +233,23 @@ def _light_commands(args):
             print(ring.export_public().decode(), end="")
         elif args.keys_cmd == "trust":
             print("agora confio na chave", ring.trust(Path(args.file).read_bytes()))
+        return EXIT_OK
 
-    elif args.cmd == "integrity":
+    if args.cmd == "integrity":
         from . import integrity
         from .signing import KeyRing
         if args.integrity_cmd == "build":
             ring = KeyRing(Path(args.key_dir) if args.key_dir else home / "keys")
             doc = integrity.sign_manifest(root, ring)
             print(f"manifesto assinado ({len(doc['files'])} arquivos, chave {doc['key_id']})")
-        else:
-            rep = integrity.verify(root, KeyRing(home / "keys"))
-            print("OK: o código confere com o manifesto assinado" if rep.ok else "FALHOU:")
-            for p in rep.problems:
-                print("  ", p)
-            if not rep.ok:
-                sys.exit(1)
+            return EXIT_OK
+        rep = integrity.verify(root, KeyRing(home / "keys"))
+        print("OK: o código confere com o manifesto assinado" if rep.ok else "FALHOU:")
+        for p in rep.problems:
+            print("  ", p)
+        return EXIT_OK if rep.ok else EXIT_FAIL
 
-    elif args.cmd == "audit":
+    if args.cmd == "audit":
         from .audit import AuditLog
         log = AuditLog(home)
         if args.audit_cmd == "verify":
@@ -56,49 +257,55 @@ def _light_commands(args):
             print(f"{'OK' if rep.ok else 'ADULTERADO'}: {rep.entries} entradas válidas")
             for p in rep.problems:
                 print("  ", p)
-            if not rep.ok:
-                sys.exit(1)
-        elif args.audit_cmd == "anchor":
+            return EXIT_OK if rep.ok else EXIT_FAIL
+        if args.audit_cmd == "anchor":
             print(log.anchor())
-        else:
-            for e in log.entries()[-args.n:]:
-                print(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e["ts"])), e["event"], e["data"])
+            return EXIT_OK
+        for e in log.entries()[-args.n:]:
+            print(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e["ts"])), e["event"], e["data"])
+        return EXIT_OK
 
-    elif args.cmd == "doctor":
+    if args.cmd == "doctor":
         from . import doctor
         checks = doctor.run_doctor(home, root)
         print(doctor.format_checks(checks))
-        sys.exit(1 if any(c.level == doctor.FAIL for c in checks) else 0)
+        return EXIT_FAIL if any(c.level == doctor.FAIL for c in checks) else EXIT_OK
 
-    elif args.cmd == "report":
+    if args.cmd == "report":
         from . import report
         rep = report.build_report(home, days=args.days)
         print(report.report_json(rep) if args.json else report.format_report(rep))
+        return EXIT_OK
 
-    elif args.cmd == "selftest":
+    if args.cmd == "selftest":
         from . import doctor
         res = doctor.run_selftest(firewall=args.firewall)
         print(doctor.format_selftest(res))
-        sys.exit(1 if any(not ok for _, ok, _ in res) else 0)
+        return EXIT_FAIL if any(not ok for _, ok, _ in res) else EXIT_OK
 
-    elif args.cmd == "notify-test":
+    if args.cmd == "notify-test":
         from .notifier import Notifier
         n = Notifier(sync=True, per_key_s=0)
         n.notify("ORCS: teste", "Se você está vendo isto, as notificações funcionam.")
         ok = bool(n.delivered)
         print("OK: notificação enviada" if ok else
               "FALHOU: nenhum método de notificação disponível (instale notify-send no Linux)")
-        sys.exit(0 if ok else 1)
+        return EXIT_OK if ok else EXIT_FAIL
 
-    elif args.cmd in ("block", "unblock", "blocks"):
+    if args.cmd in ("block", "unblock", "blocks"):
         from . import ipblock
         if args.cmd == "blocks":
+            _, err = ipblock.load_block_state(home / ipblock.STATE)
+            if err:
+                print(f"FALHOU: estado de bloqueios ilegível ({err}); "
+                      "não dá para afirmar que nada está bloqueado")
+                return EXIT_FAIL
             st = ipblock.read_status(home)
             for b in st["blocked"]:
                 print(f"{b['ip']}  (volta em {b['remaining_s']} s)  {b['reason']}")
             if not st["blocked"]:
                 print("nenhum IP bloqueado")
-            return
+            return EXIT_OK
         if args.cmd == "block" and args.dry_run:
             import tempfile
             from .isolation import DryRunner
@@ -109,21 +316,23 @@ def _light_commands(args):
             for c in dr.commands:
                 print(" ".join(c))
             print("\n(ensaio: nada foi alterado)" if res.ok else res.message)
-            return
+            for ip, why in res.refused.items():
+                print(f"  recusado {ip}: {why}")
+            return EXIT_OK if res.ok and not res.refused else EXIT_FAIL
         blk = ipblock.IpBlocker(home)
         res = blk.block(args.ips, args.timeout, "manual", protect=args.allow) if args.cmd == "block" \
             else blk.unblock(args.ips or None)
         print(("OK: " if res.ok else "FALHOU: ") + res.message)
         for ip, why in res.refused.items():
             print(f"  recusado {ip}: {why}")
-        if not res.ok:
-            sys.exit(1)
+        return EXIT_OK if res.ok and not res.refused else EXIT_FAIL
 
-    elif args.cmd == "dashboard":
+    if args.cmd == "dashboard":
         from .dashboard_server import serve
         serve(home, port=args.port, root=root)
+        return EXIT_OK
 
-    elif args.cmd == "supervise":
+    if args.cmd == "supervise":
         from .supervisor import Supervisor, SupervisorConfig
         rest = list(args.agent_args)
         if rest[:1] == ["--"]:
@@ -134,11 +343,11 @@ def _light_commands(args):
             check_permissions=not args.no_perm_check,
             trusted_uids=(0,) if os.name != "posix" or os.geteuid() == 0 else (os.geteuid(),))
         Supervisor(cfg).run()
+        return EXIT_OK
 
-    elif args.cmd == "service":
+    if args.cmd == "service":
         from . import service
-        from .isolation import detect_platform
-        osn = detect_platform()
+        osn = isolation.detect_platform()
         spec = service.ServiceSpec(
             install_dir=getattr(args, "install_dir", None) or service.default_install_dir(osn),
             home=getattr(args, "home", None) or service.default_home(osn),
@@ -167,23 +376,32 @@ def _light_commands(args):
                 print(text)
         for c in res.commands:
             print("$", " ".join(map(str, c)))
-        if not res.ok:
-            sys.exit(1)
+        return EXIT_OK if res.ok else EXIT_FAIL
+
+    return EXIT_FAIL        # comando leve desconhecido: nunca sucesso silencioso
 
 
-def main():
+# ------------------------------------------------------------------ parser
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="orcs",
                                  description="ORCS - agente de segurança com IA")
     from . import __version__
     ap.add_argument("--version", action="version", version=f"orcs {__version__}")
+    ap.add_argument("--home", help=_HOME_HELP)
+    # --home em todo comando (default SUPPRESS: não apaga o --home global)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--home", default=argparse.SUPPRESS, help=_HOME_HELP)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    l = sub.add_parser("learn", help="aprende o comportamento normal da máquina")
-    l.add_argument("--minutes", type=float, default=10)
-    l.add_argument("--interval", type=float, default=5)
+    def add(name, **kw):
+        return sub.add_parser(name, parents=[common], **kw)
 
-    r = sub.add_parser("run", help="monitora continuamente")
-    r.add_argument("--interval", type=float, default=5)
+    l = add("learn", help="aprende o comportamento normal da máquina")
+    l.add_argument("--minutes", type=_float_range(0.01, 10080, "--minutes"), default=10)
+    l.add_argument("--interval", type=_interval, default=5)
+
+    r = add("run", help="monitora continuamente")
+    r.add_argument("--interval", type=_interval, default=5)
     r.add_argument("--auto-respond", action="store_true",
                    help="suspende automaticamente (reversível) ameaças críticas")
     r.add_argument("--watch", nargs="+", metavar="PASTA",
@@ -197,76 +415,85 @@ def main():
     r.add_argument("--net-response", choices=["graduated", "isolate", "block"], default="graduated",
                    help="graduated: bloqueia só os IPs do ataque e isola tudo se a evidência for forte; "
                         "isolate: sempre isola tudo; block: nunca isola tudo")
-    r.add_argument("--block-timeout", type=int, default=3600, metavar="SEG",
+    r.add_argument("--block-timeout", type=_timeout, default=3600, metavar="SEG",
                    help="duração do bloqueio automático de IPs (padrão 3600)")
     r.add_argument("--isolate-allow", nargs="*", default=[], metavar="IP",
                    help="IPs que continuam liberados no isolamento automático")
-    r.add_argument("--isolate-timeout", type=int, default=900, metavar="SEG",
+    r.add_argument("--isolate-timeout", type=_timeout, default=900, metavar="SEG",
                    help="duração do isolamento automático (padrão 900)")
 
-    bk = sub.add_parser("block", help="bloqueia só estes IPs (a máquina continua na rede)")
+    bk = add("block", help="bloqueia só estes IPs (a máquina continua na rede)")
     bk.add_argument("ips", nargs="+", metavar="IP")
-    bk.add_argument("--timeout", type=int, default=3600, metavar="SEG")
+    bk.add_argument("--timeout", type=_timeout, default=3600, metavar="SEG")
     bk.add_argument("--allow", nargs="*", default=[], metavar="IP", help="IPs que nunca devem ser bloqueados")
     bk.add_argument("--dry-run", action="store_true", help="só mostra os comandos")
-    ub = sub.add_parser("unblock", help="remove bloqueios de IP (todos, se nenhum IP for dado)")
+    ub = add("unblock", help="remove bloqueios de IP (todos, se nenhum IP for dado)")
     ub.add_argument("ips", nargs="*", metavar="IP")
-    dc = sub.add_parser("doctor", help="diagnóstico: o que está bom, o que falta e como consertar")
-    dc.add_argument("--home", help="pasta de estado (padrão: $ORCS_HOME ou ~/.orcs)")
-    rpt = sub.add_parser("report", help="relatório de eficácia: falsos alarmes, volume e se já dá para ligar respostas automáticas")
-    rpt.add_argument("--home", help="pasta de estado (padrão: $ORCS_HOME ou ~/.orcs)")
-    rpt.add_argument("--days", type=float, default=30.0, help="janela em dias (padrão: 30)")
+    add("doctor", help="diagnóstico: o que está bom, o que falta e como consertar")
+    rpt = add("report", help="relatório de eficácia: falsos alarmes, volume e se já dá para ligar respostas automáticas")
+    rpt.add_argument("--days", type=_float_range(0.01, 3650, "--days"), default=30.0,
+                     help="janela em dias (padrão: 30)")
     rpt.add_argument("--json", action="store_true", help="saída em JSON")
-    stf = sub.add_parser("selftest", help="prova, com ataques simulados e inofensivos, que a proteção funciona aqui")
+    stf = add("selftest", help="prova, com ataques simulados e inofensivos, que a proteção funciona aqui")
     stf.add_argument("--firewall", action="store_true",
                      help="também testa o firewall de verdade (bloqueia por segundos um IP de documentação)")
-    sub.add_parser("notify-test", help="mostra uma notificação de teste (confirma que ela chega até você)")
-    sub.add_parser("blocks", help="lista os IPs bloqueados")
+    add("notify-test", help="mostra uma notificação de teste (confirma que ela chega até você)")
+    add("blocks", help="lista os IPs bloqueados")
+    cr = add("canary-reset",
+             help="recria/restaura arquivos-isca apagados ou alterados e para o alerta repetido")
+    cr.add_argument("paths", nargs="*", metavar="PASTA_OU_ISCA",
+                    help="limitar a estas pastas/iscas (padrão: todas as registradas)")
+    cr.add_argument("--yes", action="store_true", help="não pedir confirmação")
 
-    i = sub.add_parser("isolate", help="isola o computador da rede (volta sozinho após o prazo)")
+    i = add("isolate", help="isola o computador da rede (volta sozinho após o prazo)")
     i.add_argument("--allow", nargs="*", default=[], metavar="IP",
                    help="IPs/redes que continuam liberados (ex.: 192.168.0.10 10.0.0.0/24)")
-    i.add_argument("--timeout", type=int, default=900, metavar="SEG")
+    i.add_argument("--timeout", type=_timeout, default=900, metavar="SEG")
     i.add_argument("--keep-remote-sessions", action="store_true",
                    help="mantém liberados os IPs das sessões SSH/RDP abertas agora")
     i.add_argument("--dry-run", action="store_true", help="só mostra os comandos")
     i.add_argument("--yes", action="store_true", help="não pedir confirmação")
-    sub.add_parser("restore-network", help="desfaz o isolamento de rede")
-    sub.add_parser("isolation-status", help="mostra se a rede está isolada e por quanto tempo")
-    f = sub.add_parser("failsafe-restore", help=argparse.SUPPRESS)
-    f.add_argument("token")
+    add("restore-network", help="desfaz o isolamento de rede")
+    add("isolation-status", help="mostra se a rede está isolada e por quanto tempo")
+    f = add("failsafe-restore")     # processo auxiliar interno, sem ajuda pública
+    f.add_argument("token", nargs="?", default=None,
+                   help=argparse.SUPPRESS)   # legado: hoje o token vem pelo stdin
 
     k = sub.add_parser("keys", help="chaves de assinatura (modelos e código)")
     ks = k.add_subparsers(dest="keys_cmd", required=True)
-    ks.add_parser("init", help="cria a chave local (se ainda não existir)")
-    ks.add_parser("list", help="lista as chaves em que este computador confia")
-    ks.add_parser("export", help="imprime a chave pública local (para confiar em outro lugar)")
-    kt = ks.add_parser("trust", help="passa a confiar numa chave pública (ex.: do fornecedor)")
+    ks.add_parser("init", parents=[common], help="cria a chave local (se ainda não existir)")
+    ks.add_parser("list", parents=[common], help="lista as chaves em que este computador confia")
+    ks.add_parser("export", parents=[common],
+                  help="imprime a chave pública local (para confiar em outro lugar)")
+    kt = ks.add_parser("trust", parents=[common],
+                       help="passa a confiar numa chave pública (ex.: do fornecedor)")
     kt.add_argument("file")
 
     ig = sub.add_parser("integrity", help="integridade do código instalado")
     igs = ig.add_subparsers(dest="integrity_cmd", required=True)
-    ib = igs.add_parser("build", help="gera e assina o manifesto de arquivos")
+    ib = igs.add_parser("build", parents=[common], help="gera e assina o manifesto de arquivos")
     ib.add_argument("--key-dir", help="chaveiro a usar na assinatura (ex.: o do fornecedor)")
-    igs.add_parser("verify", help="confere o código contra o manifesto assinado")
+    igs.add_parser("verify", parents=[common], help="confere o código contra o manifesto assinado")
 
     au = sub.add_parser("audit", help="log de auditoria à prova de adulteração")
     aus = au.add_subparsers(dest="audit_cmd", required=True)
-    av = aus.add_parser("verify", help="verifica a cadeia de hashes")
+    av = aus.add_parser("verify", parents=[common], help="verifica a cadeia de hashes")
     av.add_argument("--anchor", help="âncora guardada antes (detecta corte do final do log)")
-    aus.add_parser("anchor", help="imprime a âncora atual (guarde fora deste computador)")
-    at = aus.add_parser("tail", help="mostra as últimas entradas")
-    at.add_argument("-n", type=int, default=20)
+    aus.add_parser("anchor", parents=[common],
+                   help="imprime a âncora atual (guarde fora deste computador)")
+    at = aus.add_parser("tail", parents=[common], help="mostra as últimas entradas")
+    at.add_argument("-n", type=_int_range(1, 100000, "-n"), default=20)
 
-    db = sub.add_parser("dashboard", help="painel local (somente leitura) no navegador")
-    db.add_argument("--home", help="pasta de estado (padrão: $ORCS_HOME ou ~/.orcs)")
-    db.add_argument("--port", type=int, default=8765, help="porta em 127.0.0.1 (padrão 8765)")
+    db = add("dashboard", help="painel local (somente leitura) no navegador")
+    db.add_argument("--port", type=_int_range(1, 65535, "--port"), default=8765,
+                    help="porta em 127.0.0.1 (padrão 8765)")
 
-    sv = sub.add_parser("supervise", help="supervisor: verifica, inicia e reinicia o agente")
-    sv.add_argument("--home", help="pasta de estado (padrão: $ORCS_HOME ou ~/.orcs)")
+    sv = add("supervise", help="supervisor: verifica, inicia e reinicia o agente")
     sv.add_argument("--tamper-policy", choices=["stop", "alert"], default="stop")
-    sv.add_argument("--heartbeat-timeout", type=float, default=60.0, metavar="SEG")
-    sv.add_argument("--verify-interval", type=float, default=30.0, metavar="SEG",
+    sv.add_argument("--heartbeat-timeout", type=_float_range(1, 3600, "--heartbeat-timeout"),
+                    default=60.0, metavar="SEG")
+    sv.add_argument("--verify-interval", type=_float_range(1, 86400, "--verify-interval"),
+                    default=30.0, metavar="SEG",
                     help="de quanto em quanto tempo o código é reverificado (padrão 30)")
     sv.add_argument("--no-perm-check", action="store_true",
                     help="não exige dono root/permissões fechadas (só para desenvolvimento)")
@@ -275,62 +502,75 @@ def main():
 
     sc = sub.add_parser("service", help="instala o supervisor como serviço do sistema")
     scs = sc.add_subparsers(dest="service_cmd", required=True)
-    si = scs.add_parser("install", help="instala e inicia o serviço")
+    si = scs.add_parser("install", parents=[common], help="instala e inicia o serviço")
     si.add_argument("--install-dir", help="onde o código fica instalado (cópia protegida)")
-    si.add_argument("--home", help="pasta de estado do serviço")
     si.add_argument("--python", default=sys.executable)
     si.add_argument("--watch", nargs="*", default=[], metavar="PASTA")
     si.add_argument("--auto-respond", action="store_true")
     si.add_argument("--auto-isolate", action="store_true")
-    si.add_argument("--isolate-timeout", type=int, default=900)
+    si.add_argument("--isolate-timeout", type=_timeout, default=900)
     si.add_argument("--net-defense", choices=["off", "balanced", "max"], default="balanced")
     si.add_argument("--net-response", choices=["graduated", "isolate", "block"], default="graduated")
     si.add_argument("--isolate-allow", nargs="*", default=[], metavar="IP")
-    si.add_argument("--interval", type=float, default=5.0)
+    si.add_argument("--interval", type=_interval, default=5.0)
     si.add_argument("--tamper-policy", choices=["stop", "alert"], default="stop")
     si.add_argument("--no-copy", action="store_true", help="roda a partir da pasta atual")
     si.add_argument("--fix-permissions", action="store_true")
     si.add_argument("--dry-run", action="store_true", help="mostra os arquivos e comandos")
-    su = scs.add_parser("uninstall", help="remove o serviço")
-    su.add_argument("--home")
+    su = scs.add_parser("uninstall", parents=[common], help="remove o serviço")
     su.add_argument("--install-dir")
     su.add_argument("--purge", action="store_true", help="apaga também chaves e auditoria")
     su.add_argument("--dry-run", action="store_true")
-    scs.add_parser("status", help="mostra se o serviço está ativo")
+    scs.add_parser("status", parents=[common], help="mostra se o serviço está ativo")
 
     for nome, ajuda in (("suspend", "suspende o processo do alerta (reversível)"),
                         ("resume", "retoma o processo do alerta"),
                         ("kill", "encerra o processo do alerta e seus filhos")):
-        x = sub.add_parser(nome, help=ajuda)
+        x = add(nome, help=ajuda)
         x.add_argument("alert_id", type=int)
         if nome == "kill":
             x.add_argument("--yes", action="store_true", help="não pedir confirmação")
 
-    sub.add_parser("scan", help="uma varredura única")
-    sub.add_parser("update", help="força tentativa de atualização do modelo")
-    sub.add_parser("rollback", help="volta ao modelo anterior")
-    sub.add_parser("status", help="mostra versão do modelo e últimos alertas")
+    add("scan", help="uma varredura única")
+    add("update", help="força tentativa de atualização do modelo")
+    add("rollback", help="volta ao modelo anterior")
+    add("status", help="mostra versão do modelo e últimos alertas")
 
-    v = sub.add_parser("verdict", help="marca um alerta como falso_positivo ou confirmado")
+    v = add("verdict", help="marca um alerta como falso_positivo ou confirmado")
     v.add_argument("id", type=int)
     v.add_argument("veredito", choices=["falso_positivo", "confirmado"])
 
-    a = sub.add_parser("allow", help="ignora um processo (nome, path:/caminho/abs ou sha256:<hex>)")
+    a = add("allow", help="ignora um processo (nome, path:/caminho/abs ou sha256:<hex>)")
     a.add_argument("name")
+    return ap
 
-    args = ap.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+
+_LIGHT = ("keys", "integrity", "audit", "supervise", "service", "dashboard",
+          "block", "unblock", "blocks", "notify-test", "doctor", "selftest", "report",
+          "canary-reset")
+
+
+def _dispatch(args) -> int:
     if args.cmd == "failsafe-restore":      # processo auxiliar; não precisa do agente completo
-        from .store import DEFAULT_DIR
-        isolation.failsafe_wait_and_restore(DEFAULT_DIR, args.token)
-        return
-    if args.cmd in ("keys", "integrity", "audit", "supervise", "service", "dashboard",
-                    "block", "unblock", "blocks", "notify-test", "doctor", "selftest", "report"):
+        token = args.token
+        if token is None:                   # caminho atual: token pelo stdin, fora do argv
+            token = sys.stdin.readline().strip()
+        if not token:
+            print("FALHOU: failsafe sem token (esperado na primeira linha do stdin)",
+                  file=sys.stderr)
+            return EXIT_FAIL
+        ok = isolation.failsafe_wait_and_restore(resolve_home(getattr(args, "home", None)), token)
+        return EXIT_OK if ok else EXIT_FAIL
+    if args.cmd in _LIGHT:
         return _light_commands(args)
+
     from .notifier import Notifier
     from .agent import Agent          # import pesado (sklearn): só depois do caso leve acima
+    from .store import Store
     from .updater import try_update
-    ag = Agent(auto_respond=getattr(args, "auto_respond", False),
+    home = resolve_home(getattr(args, "home", None))
+    ag = Agent(store=Store(home),
+               auto_respond=getattr(args, "auto_respond", False),
                watch_dirs=getattr(args, "watch", None),
                auto_isolate=getattr(args, "auto_isolate", False),
                isolate_timeout_s=getattr(args, "isolate_timeout", 900),
@@ -350,22 +590,24 @@ def main():
         print(f"{n} amostras coletadas.")
         res = try_update(ag.store, ag.det)
         print(res.reason, res.metrics)
-    elif args.cmd in ("suspend", "resume", "kill"):
+        return EXIT_OK
+    if args.cmd in ("suspend", "resume", "kill"):
         row = ag.store.alert_by_id(args.alert_id)
         if not row:
-            print("alerta não encontrado")
-            return
+            print(f"FALHOU: alerta {args.alert_id} não encontrado")
+            return EXIT_FAIL
         _, pid, name, sev, rule = row
         print(f"Alerta {args.alert_id}: {name} (pid {pid}) — {rule}, severidade {sev}")
         if args.cmd == "kill" and not args.yes:
             if input("Encerrar é irreversível. Digite 'sim' para confirmar: ").strip().lower() != "sim":
                 print("cancelado")
-                return
+                return EXIT_CANCEL
         fn = {"suspend": response.suspend, "kill": response.kill}.get(args.cmd)
         res = fn(pid, expected_name=name) if fn else response.resume(pid)
         ag.store.log_action(res.action, pid, name, res.ok, res.message, args.alert_id)
         print(("OK: " if res.ok else "FALHOU: ") + res.message)
-    elif args.cmd == "isolate":
+        return EXIT_OK if res.ok else EXIT_FAIL
+    if args.cmd == "isolate":
         allow = list(args.allow)
         remotes = isolation.detect_remote_sessions()
         if remotes and args.keep_remote_sessions:
@@ -380,53 +622,115 @@ def main():
             for c in dr.commands:
                 print(" ".join(c))
             print("\n(ensaio: nada foi alterado)" if res.ok else res.message)
-            return
+            return EXIT_OK if res.ok else EXIT_FAIL
         if remotes and not args.keep_remote_sessions:
             print(f"ATENÇÃO: há sessões remotas abertas ({', '.join(remotes)}). "
                   "Isolar vai derrubá-las. Use --keep-remote-sessions para mantê-las.")
         if not args.yes and input("Isolar a rede agora? Digite 'sim': ").strip().lower() != "sim":
             print("cancelado")
-            return
+            return EXIT_CANCEL
         res = ag.isolator.isolate(allow=allow, timeout_s=args.timeout, reason="manual")
         ag.store.log_action("isolate", 0, "rede", res.ok, res.message)
         print(("OK: " if res.ok else "FALHOU: ") + res.message)
-    elif args.cmd == "restore-network":
+        return EXIT_OK if res.ok else EXIT_FAIL
+    if args.cmd == "restore-network":
         res = ag.isolator.restore()
         ag.store.log_action("restore-network", 0, "rede", res.ok, res.message)
         print(("OK: " if res.ok else "FALHOU: ") + res.message)
-    elif args.cmd == "isolation-status":
-        print(ag.isolator.status())
-    elif args.cmd == "run":
+        return EXIT_OK if res.ok else EXIT_FAIL
+    if args.cmd == "isolation-status":
+        st = ag.isolator.status()
+        print(st)
+        if st.get("unknown") or st.get("state") == "corrupt":
+            print("FALHOU: estado de isolamento ilegível; não dá para afirmar "
+                  "que a rede está normal")
+            return EXIT_FAIL
+        return EXIT_OK
+    if args.cmd == "run":
         ag.run(interval=args.interval)
-    elif args.cmd == "scan":
+        return EXIT_OK
+    if args.cmd == "scan":
         for x in ag.scan_once():
             print(x)
-    elif args.cmd == "update":
+        return EXIT_OK
+    if args.cmd == "update":
         res = try_update(ag.store, ag.det)
         print(res.reason, res.metrics)
-    elif args.cmd == "rollback":
-        print("ok" if ag.det.rollback() else "não há versão anterior")
-    elif args.cmd == "status":
+        return EXIT_OK      # rejeição pelo portão de qualidade é resultado, não falha
+    if args.cmd == "rollback":
+        if ag.det.rollback():
+            print("ok")
+            return EXIT_OK
+        print("FALHOU: não há versão anterior válida do modelo")
+        return EXIT_FAIL
+    if args.cmd == "status":
         print(f"modelo ativo: v{ag.det.version}  limiar: {ag.det.threshold:.3f}")
+        # custo do ciclo do agente em execução (métricas gravadas no heartbeat)
+        try:
+            import json as _json
+            hb = _json.loads((ag.store.base / "heartbeat").read_text(encoding="utf-8"))
+            stages = (hb.get("perf") or {}).get("stages") or {}
+            if stages:
+                print("--- custo do ciclo (última/média/máx ms) ---")
+                for name, m in stages.items():
+                    print(f"{name}: {m.get('last_ms')}/{m.get('avg_ms')}/{m.get('max_ms')}"
+                          f"  execuções={m.get('n')} falhas={m.get('fail')}")
+        except Exception:
+            pass  # sem heartbeat/métricas: status continua útil sem inventar número
         for row in ag.store.recent_alerts():
             print(row)
         print("--- ações recentes ---")
         for row in ag.store.recent_actions():
             print(row)
-    elif args.cmd == "verdict":
+        return EXIT_OK
+    if args.cmd == "verdict":
         try:
             changed = ag.store.set_verdict(args.id, args.veredito)
         except (ValueError, LookupError) as e:
-            print(f"erro: {e}")
-            return
+            print(f"FALHOU: {e}")
+            return EXIT_FAIL
         print("registrado" if changed else "já estava registrado (nada duplicado)")
-    elif args.cmd == "allow":
+        return EXIT_OK
+    if args.cmd == "allow":
         try:
             entry = ag.store.allow(args.name)
         except ValueError as e:
-            print(f"erro: {e}")
-            return
+            print(f"FALHOU: {e}")
+            return EXIT_FAIL
         print(f"ok: {entry}")
+        return EXIT_OK
+    print(f"FALHOU: comando desconhecido: {args.cmd}", file=sys.stderr)
+    return EXIT_FAIL
+
+
+def _expected_errors() -> tuple:
+    """Erros de uso/ambiente que viram mensagem legível + exit 1 (sem traceback
+    cru para usuário não técnico). Bug de verdade continua com traceback."""
+    errors = [OSError, ValueError, LookupError]
+    try:
+        from .signing import SignatureError      # inclui KeyringError (chave inválida)
+        errors.append(SignatureError)
+    except Exception:  # noqa: BLE001 - sem cryptography, o resto continua valendo
+        pass
+    return tuple(errors)
+
+
+def main(argv=None):
+    """Ponto de entrada. Levanta SystemExit com o código (o launcher.py instalado
+    só chama main(): retornar o código sem sair perderia o exit code no serviço)."""
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    try:
+        code = _dispatch(args)
+    except KeyboardInterrupt:
+        print("\ncancelado", file=sys.stderr)
+        code = EXIT_CANCEL
+    except BrokenPipeError:
+        code = EXIT_FAIL
+    except _expected_errors() as e:
+        print(f"FALHOU: {e}", file=sys.stderr)
+        code = EXIT_FAIL
+    sys.exit(code)
 
 
 if __name__ == "__main__":

@@ -11,9 +11,16 @@ Segurança:
 
 Quando o agente roda como serviço (root), a notificação é entregue ao usuário que está na sessão
 gráfica (runuser / launchctl asuser). Se nenhum método existir, devolve False e só registra no log.
+
+Windows: toast de verdade via WinRT chamado do Windows PowerShell 5.1 (``powershell.exe``; o
+PowerShell 7+/``pwsh`` não projeta WinRT). Título e texto NUNCA são interpolados no script: vão
+em base64 dentro de um ``-EncodedCommand`` e entram no XML do toast por ``InnerText`` (DOM, sem
+escape manual). Se o toast falhar (ex.: sessão 0 do serviço, onde nenhum toast chega), cai para
+o ``msg *`` antigo como último recurso — ele não existe no Windows Home, por isso é só fallback.
 """
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import re
@@ -34,6 +41,39 @@ def clean(text, limit: int) -> str:
     t = _CONTROL.sub(" ", str(text if text is not None else ""))
     t = re.sub(r"\s+", " ", t).strip().lstrip("-").strip()
     return t if len(t) <= limit else t[: limit - 1] + "…"
+
+
+# AppUserModelID do próprio Windows PowerShell: sem um AUMID registrado o toast
+# simplesmente não aparece; usar o do PowerShell é o caminho conhecido sem instalar
+# atalho/registro (o toast aparece como vindo do Windows PowerShell).
+_PS_AUMID = r"{1AC14E77-02E5-4C5D-9444-2C3296291B3A}\WindowsPowerShell\v1.0\powershell.exe"
+
+# Script fixo: só os dois base64 (alfabeto [A-Za-z0-9+/=], nada executável) variam.
+_TOAST_PS = """
+$ErrorActionPreference = 'Stop'
+$title = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{title_b64}'))
+$text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{text_b64}'))
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(
+    [Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$nodes = $template.GetElementsByTagName('text')
+$nodes.Item(0).InnerText = $title
+$nodes.Item(1).InnerText = $text
+$toast = [Windows.UI.Notifications.ToastNotification]::new($template)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{aumid}').Show($toast)
+"""
+
+
+def windows_toast_command(title: str, text: str) -> list[str]:
+    """argv do toast WinRT via Windows PowerShell (sem shell, sem interpolar o texto)."""
+    script = _TOAST_PS.format(
+        title_b64=base64.b64encode(title.encode("utf-8")).decode("ascii"),
+        text_b64=base64.b64encode(text.encode("utf-8")).decode("ascii"),
+        aumid=_PS_AUMID)
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+            "-EncodedCommand", encoded]
 
 
 class Notifier:
@@ -59,8 +99,10 @@ class Notifier:
     # ---------------------------------------------------------------- entrega
     @staticmethod
     def _run(cmd) -> bool:
+        # PowerShell + WinRT demora para subir; os demais são quase instantâneos.
+        timeout = 15 if cmd and cmd[0] == "powershell" else 5
         try:
-            return subprocess.run(cmd, capture_output=True, timeout=5).returncode == 0
+            return subprocess.run(cmd, capture_output=True, timeout=timeout).returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
 
@@ -105,7 +147,10 @@ class Notifier:
                    text, title]
             return [["launchctl", "asuser", str(uid), *osa]] if uid else [osa]
         if self.os == "windows":
-            return [["msg", "*", "/TIME:60", f"{title}: {text}"]]
+            # Alternativas, nesta ordem (ver _deliver): toast WinRT primeiro;
+            # msg * só como fallback (não existe no Windows Home).
+            return [windows_toast_command(title, text),
+                    ["msg", "*", "/TIME:60", f"{title}: {text}"]]
         return []
 
     def _deliver(self, title: str, text: str) -> bool:
@@ -116,6 +161,9 @@ class Notifier:
                 continue
             if self._runner(cmd):
                 ok = True
+                if self.os == "windows":
+                    break       # toast e msg são alternativas: não duplicar o aviso
+            # Linux root: um comando por usuário gráfico, todos devem receber.
         if not ok:
             log.warning("NOTIFICAÇÃO (sem como exibir): %s — %s", title, text)
         return ok

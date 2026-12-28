@@ -222,11 +222,8 @@ def test_real_isolation_in_disposable_network_namespace():
         raise unittest.SkipTest("teste real só em Linux")
     if os.geteuid() != 0:
         raise unittest.SkipTest("precisa de root")
-    if not shutil.which("unshare") or not (shutil.which("nft") or shutil.which("iptables")):
-        raise unittest.SkipTest("faltam unshare e nft/iptables")
-    probe = subprocess.run(["unshare", "--net", "true"], capture_output=True)
-    if probe.returncode != 0:
-        raise unittest.SkipTest("kernel não permite criar namespace de rede")
+    from netns_probe import require_netns
+    require_netns()          # sem permissão de aplicar regra: pula, não falha
 
     p = subprocess.run(["unshare", "--net", sys.executable, str(ROOT / "tests" / "netns_scenario.py")],
                        capture_output=True, text=True, timeout=240)

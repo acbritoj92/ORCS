@@ -130,8 +130,8 @@ def test_selftest_real_firewall_blocks_and_cleans_up():
     from orcs.isolation import is_admin
     if not is_admin() or not (shutil.which("nft") or shutil.which("iptables")):
         raise unittest.SkipTest("precisa de root e nft/iptables")
-    if subprocess.run(["unshare", "--net", "true"], capture_output=True).returncode != 0:
-        raise unittest.SkipTest("sem namespace de rede")
+    from netns_probe import require_netns
+    require_netns()          # sem permissão de aplicar regra: pula, não falha
     # roda dentro de um namespace descartável: o firewall do host nunca é tocado
     code = ("import sys; sys.path.insert(0, %r); from orcs import doctor; "
             "r = doctor.run_selftest(firewall=True); print(doctor.format_selftest(r)); "

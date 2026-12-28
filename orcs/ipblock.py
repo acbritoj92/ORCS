@@ -716,7 +716,12 @@ class IpBlocker:
     # --- failsafe: processo separado que expira mesmo se o agente morrer ---
     def _spawn_failsafe(self):
         pkg_root = str(Path(__file__).resolve().parent.parent)
-        env = dict(os.environ, ORCS_HOME=str(self.dir))
+        # Ambiente mínimo (igual ao failsafe do isolamento): LD_PRELOAD/PYTHON* de
+        # quem chamou não podem sequestrar o processo que expira os bloqueios.
+        keep = ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "ProgramData",
+                "LANG", "LC_ALL", "TZ")
+        env = {k: os.environ[k] for k in keep if k in os.environ}
+        env["ORCS_HOME"] = str(self.dir)
         kwargs = {}
         if os.name == "nt":
             kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED | NEW_PROCESS_GROUP

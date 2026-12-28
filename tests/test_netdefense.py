@@ -670,12 +670,8 @@ def test_cli_exposes_net_defense():
 
 # ---------------------------------------------------------------- isolamento de verdade (netns)
 def _netns_run(backend):
-    if os.environ.get("ORCS_SKIP_NETNS"):
-        raise unittest.SkipTest("desligado por ORCS_SKIP_NETNS (mutação rápida)")
-    if not shutil.which("unshare") or not shutil.which(backend):
-        raise unittest.SkipTest(f"faltam unshare e {backend}")
-    if subprocess.run(["unshare", "--net", "true"], capture_output=True).returncode != 0:
-        raise unittest.SkipTest("sem permissão para criar namespace de rede")
+    from netns_probe import require_netns
+    require_netns(backend)   # sem permissão de aplicar regra: pula, não falha
     p = subprocess.run(["unshare", "--net", sys.executable, str(ROOT / "tests" / "netdefense_scenario.py")],
                        capture_output=True, text=True, timeout=300,
                        env=dict(os.environ, ORCS_TEST_BACKEND=backend))

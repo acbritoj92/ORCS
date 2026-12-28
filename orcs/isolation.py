@@ -973,18 +973,35 @@ class NetworkIsolator:
 
     # --- failsafe: processo separado que restaura mesmo se o agente morrer ---
     def _spawn_failsafe(self, token: str, timeout_s: int):
+        """Sobe o failsafe sem vazar o token: nada de argv (visível no ``ps`` para
+        qualquer usuário) nem de ambiente herdado inteiro (``LD_PRELOAD``/``PYTHON*``
+        de quem chamou não podem sequestrar o processo que destrava a rede).
+        O token vai pelo stdin, lido na primeira linha; ``-I`` isola o interpretador
+        e o caminho do pacote é o único argumento (não é segredo)."""
         pkg_root = str(Path(__file__).resolve().parent.parent)
-        env = dict(os.environ, ORCS_HOME=str(self.dir), PYTHONPATH=pkg_root)
+        # Ambiente mínimo: só o que os comandos de firewall precisam para existir.
+        keep = ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "ProgramData",
+                "LANG", "LC_ALL", "TZ")
+        env = {k: os.environ[k] for k in keep if k in os.environ}
+        env["ORCS_HOME"] = str(self.dir)
         kwargs = {}
         if os.name == "nt":
             kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED | NEW_PROCESS_GROUP
         else:
             kwargs["start_new_session"] = True
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                "from orcs.isolation import failsafe_wait_and_restore; "
+                "failsafe_wait_and_restore(sys.argv[2], sys.stdin.readline().strip())")
         try:
-            subprocess.Popen(
-                [sys.executable, "-m", "orcs", "failsafe-restore", token],
-                cwd=pkg_root, env=env, stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-c", code, pkg_root, str(self.dir)],
+                cwd=pkg_root, env=env, stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+            try:
+                proc.stdin.write((token + "\n").encode())
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass        # failsafe sem token sai sozinho; resta o loop do agente
         except OSError:
             pass  # ainda resta a verificação no loop do agente
 
