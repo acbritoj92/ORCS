@@ -182,8 +182,11 @@ class Panel:
                 "entries": log.entries()[-MAX_AUDIT * 3:] if self._audit_readable() else []}
 
     def _audit_readable(self) -> bool:
-        p = self.home / "audit.log"
-        return p.is_file() and p.stat().st_size <= 64 * 1024 * 1024
+        # ativo + rotacionados (audit.log.1...): lê se o total retido couber no teto
+        segs = [p for p in self.home.glob("audit.log*")
+                if p.name == "audit.log" or p.name.removeprefix("audit.log.").isdigit()]
+        return bool(segs) and all(p.is_file() for p in segs) and \
+            sum(p.stat().st_size for p in segs) <= 64 * 1024 * 1024
 
     def _integrity_check(self) -> list:
         return list(integrity.verify(self.root, self.keys).problems)
