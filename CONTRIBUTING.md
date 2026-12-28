@@ -8,7 +8,7 @@ honestidade sobre limites — o projeto inteiro é construído em cima disso.
 
 - Leia as [Limitações](README.md#limitações-leia-antes-de-confiar) e o
   [ROADMAP](ROADMAP.md): muita coisa que parece bug já está documentada como limite conhecido
-  (Windows/macOS sem validação real, sem feed de reputação, root vence tudo etc.).
+  (Windows/macOS sem validação real, feed de reputação só opt-in e sinal fraco, root vence tudo etc.).
 - Rode `python -m orcs doctor` e `python -m orcs selftest` e cole a saída na issue, se for
   um problema de funcionamento. Eles só leem; não mudam nada na máquina.
 - **Nunca cole** token do painel, chave privada, âncora de auditoria nem linha de comando com
