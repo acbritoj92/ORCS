@@ -31,6 +31,7 @@ from pathlib import Path
 from . import isolation, response
 
 EXIT_OK, EXIT_FAIL, EXIT_CANCEL = 0, 1, 130
+EXIT_USAGE = 2          # uso inválido (mesmo código do argparse)
 _HOME_HELP = "pasta de estado (padrão: $ORCS_HOME, pasta do serviço instalado ou ~/.orcs)"
 
 
@@ -210,6 +211,73 @@ def _canary_reset(home: Path, only_paths=(), yes: bool = False,
     return EXIT_FAIL if failed else EXIT_OK
 
 
+# ------------------------------------------------------------------ phishing
+def _phishing_cmd(args, home: Path) -> int:
+    """Análise local de URL/e-mail: nenhuma rede, link nunca seguido.
+
+    Saída: 0 provavelmente legítimo, 1 suspeito/phishing, 2 uso inválido.
+    Com --registrar, suspeito/phishing vira alerta no banco (sem features:
+    nunca entra no treino do modelo) — só host/veredito/sinais, sem o texto
+    do e-mail nem a URL inteira, que podem conter dado pessoal/token.
+    """
+    from . import phishing
+    fontes = [bool(args.url), bool(args.eml), bool(args.texto)]
+    if sum(fontes) != 1:
+        print("uso: orcs phishing URL | orcs phishing --eml arquivo.eml | "
+              "orcs phishing --texto  (exatamente uma fonte)", file=sys.stderr)
+        return EXIT_USAGE
+    if args.url:
+        resultado = phishing.analisar_url(args.url)
+    elif args.eml:
+        try:
+            dados = Path(args.eml).expanduser().read_bytes()
+        except OSError as e:
+            print(f"FALHOU: não consegui ler {args.eml}: {e}", file=sys.stderr)
+            return EXIT_USAGE
+        if not dados.strip():
+            print("FALHOU: arquivo .eml vazio", file=sys.stderr)
+            return EXIT_USAGE
+        resultado = phishing.analisar_eml(dados)
+    else:
+        texto = sys.stdin.read()
+        if not texto.strip():
+            print("FALHOU: nenhum texto recebido na entrada padrão", file=sys.stderr)
+            return EXIT_USAGE
+        resultado = phishing.analisar_texto(texto)
+
+    if args.json:
+        print(json.dumps(resultado.para_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(phishing.formatar(resultado))
+
+    if args.registrar:
+        if resultado.veredito == phishing.LEGITIMO:
+            print("(nada registrado: veredito provavelmente legítimo)")
+        else:
+            from urllib.parse import urlsplit
+            host = ""
+            if args.url:
+                bruto = args.url if "://" in args.url else "https://" + args.url
+                host = urlsplit(bruto).hostname or ""
+            detalhe = (f"{resultado.veredito} ({resultado.pontuacao}/100)"
+                       + (f" host={host}" if host else "")
+                       + " sinais=" + ",".join(s.codigo for s in resultado.sinais))
+            try:
+                from .store import Store
+                store = Store(home)
+                try:
+                    store.add_alert(
+                        "phishing", f"cli_{resultado.veredito}",
+                        4 if resultado.veredito == phishing.PHISHING else 3,
+                        0, "orcs", detalhe, float(resultado.pontuacao), [])
+                finally:
+                    store.close()
+                print("(alerta registrado no banco do ORCS)")
+            except Exception as e:  # noqa: BLE001 - registrar é opcional, análise já saiu
+                print(f"aviso: não consegui registrar o alerta: {e}", file=sys.stderr)
+    return EXIT_OK if resultado.veredito == phishing.LEGITIMO else EXIT_FAIL
+
+
 # ------------------------------------------------------------------ comandos leves
 def _light_commands(args) -> int:
     """Comandos que não precisam do agente completo (nem do scikit-learn)."""
@@ -218,6 +286,9 @@ def _light_commands(args) -> int:
 
     if args.cmd == "canary-reset":
         return _canary_reset(home, only_paths=args.paths, yes=args.yes)
+
+    if args.cmd == "phishing":
+        return _phishing_cmd(args, home)
 
     if args.cmd == "keys":
         from .signing import KeyRing
@@ -531,6 +602,18 @@ def build_parser() -> argparse.ArgumentParser:
         if nome == "kill":
             x.add_argument("--yes", action="store_true", help="não pedir confirmação")
 
+    ph = add("phishing", help="analisa URL/e-mail suspeito localmente, sem rede "
+                              "(0 legítimo, 1 suspeito/phishing, 2 uso inválido)")
+    ph.add_argument("url", nargs="?", metavar="URL",
+                    help="URL ou domínio a analisar (nunca é acessado)")
+    ph.add_argument("--eml", metavar="ARQUIVO",
+                    help="analisa um arquivo .eml (anexo nunca é executado)")
+    ph.add_argument("--texto", action="store_true",
+                    help="lê texto colado da entrada padrão (Ctrl+D encerra)")
+    ph.add_argument("--registrar", action="store_true",
+                    help="se suspeito/phishing, registra alerta no banco do ORCS")
+    ph.add_argument("--json", action="store_true", help="saída em JSON")
+
     add("scan", help="uma varredura única")
     add("update", help="força tentativa de atualização do modelo")
     add("rollback", help="volta ao modelo anterior")
@@ -547,7 +630,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 _LIGHT = ("keys", "integrity", "audit", "supervise", "service", "dashboard",
           "block", "unblock", "blocks", "notify-test", "doctor", "selftest", "report",
-          "canary-reset")
+          "canary-reset", "phishing")
 
 
 def _dispatch(args) -> int:
