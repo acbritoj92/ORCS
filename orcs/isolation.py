@@ -52,6 +52,7 @@ IPT_IN = "ORCS_ISO_IN"
 IPT_OUT = "ORCS_ISO_OUT"
 IPT_COMMENT = "orcs_isolation"
 WIN_PREFIX = "ORCS_ISOLATION"
+FW_BACKUP_NAME = "fw_backup.wfw"
 MAC_RULES = "pf_isolation.conf"
 
 DEFAULT_TIMEOUT_S = 900
@@ -555,6 +556,30 @@ class NetworkIsolator:
         st["active"] = st["state"] != "inactive"
         atomic_write(self.state_file, (json.dumps(st, indent=2) + "\n").encode(), 0o600)
 
+    # --- backup do firewall do Windows (fw_backup.wfw) ---
+    @property
+    def _fw_backup(self) -> Path:
+        return self.dir / FW_BACKUP_NAME
+
+    def _discard_fw_backup(self):
+        """Apaga o backup e temporários de export. Só chamar quando NÃO há
+        isolamento ativo/restore pendente: com blockoutbound vivo, o backup é
+        a única forma de devolver a política anterior do usuário."""
+        for path in [self._fw_backup, *self.dir.glob("fw_backup.*.tmp.wfw")]:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                log.warning("não consegui apagar %s: %s", path, e)
+
+    def _discard_fw_backup_temps(self):
+        for path in self.dir.glob("fw_backup.*.tmp.wfw"):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
     def is_active(self) -> bool:
         st, err = self._load_checked()
         if err:
@@ -584,7 +609,7 @@ class NetworkIsolator:
         if self.backend == "iptables":
             return _linux_ipt_isolate(v4, v6)
         if self.backend == "netsh":
-            return _windows_isolate(v4, v6, str(self.dir / "fw_backup.wfw"))
+            return _windows_isolate(v4, v6, str(self._fw_backup))
         if self.backend == "pf":
             return _mac_isolate(str(self.dir / MAC_RULES))
         raise RuntimeError(f"isolamento não suportado neste sistema ({self.os})")
@@ -597,7 +622,7 @@ class NetworkIsolator:
         if backend == "iptables":
             return _linux_ipt_restore()
         if backend == "netsh":
-            return _windows_restore(allow_count, str(self.dir / "fw_backup.wfw"))
+            return _windows_restore(allow_count, str(self._fw_backup))
         if backend == "pf":
             return _mac_restore(pf_was_enabled)
         raise RuntimeError(f"isolamento não suportado neste sistema ({self.os})")
@@ -660,7 +685,7 @@ class NetworkIsolator:
             blocked, probe = self._windows_policy_blocked()
             done += probe
             if blocked:
-                backup = self.dir / "fw_backup.wfw"
+                backup = self._fw_backup
                 if backup.exists():
                     cmd = ["netsh", "advfirewall", "import", str(backup)]
                     rc, out = self.runner.run(cmd)
@@ -729,6 +754,8 @@ class NetworkIsolator:
             self._mark_restore_failed({**base, "state": "restore_failed", "active": True,
                                        "cleanup_unknown": True}, msg)
             return IsolationResult(False, msg, done, [e[2] for e in real])
+        if self.backend == "netsh":
+            self._discard_fw_backup()   # limpeza ok: backup órfão não serve mais
         self._save({**base, "state": "inactive", "active": False, "expires_at": 0.0,
                     "last_error": f"recuperado de estado corrompido: {err}"[:500],
                     "restored_at": time.time()})
@@ -790,7 +817,29 @@ class NetworkIsolator:
         # grava o estado ANTES de mexer no firewall: se algo morrer no meio, o restore sabe o que fazer
         self._save(st)
 
-        done, errors = self._run_all(plan)
+        done, errors = [], []
+        if self.backend == "netsh" and plan and plan[0][:3] == ["netsh", "advfirewall", "export"]:
+            # netsh export NÃO sobrescreve arquivo existente: exportar direto para
+            # fw_backup.wfw quebra o segundo isolamento se um backup anterior
+            # sobrou. Exporta para temporário único e renomeia atomicamente por
+            # cima do antigo (os.replace sobrescreve também no Windows).
+            tmp_backup = self.dir / f"fw_backup.{secrets.token_hex(6)}.tmp.wfw"
+            export_cmd = [*plan[0][:3], str(tmp_backup)]
+            rc, out = self.runner.run(export_cmd)
+            done.append(export_cmd)
+            if rc != 0:
+                errors = [(export_cmd, rc, out)]
+                self._discard_fw_backup_temps()
+            elif tmp_backup.exists():
+                os.replace(tmp_backup, self._fw_backup)
+            elif isinstance(self.runner, CommandRunner):
+                errors = [(export_cmd, 1, "netsh export não criou o arquivo de backup")]
+            # DryRunner/roteirizado não cria arquivo: segue sem backup físico.
+            if not errors:
+                rest_done, errors = self._run_all(plan[1:])
+                done += rest_done
+        else:
+            done, errors = self._run_all(plan)
         if not errors:
             verify = _linux_nft_verify() if self.backend == "nft" else (
                 _linux_ipt_verify() if self.backend == "iptables" else [])
@@ -816,6 +865,8 @@ class NetworkIsolator:
                     self._spawn_failsafe(token, MIN_TIMEOUT_S)
                 return IsolationResult(False, msg, done,
                                        [e[2] for e in errors] + [e[2] for e in real_rb])
+            if self.backend == "netsh":
+                self._discard_fw_backup()
             st["state"] = "inactive"
             st["active"] = False
             st["last_error"] = f"isolamento falhou e foi desfeito: {' '.join(c)} -> {out or rc}"
@@ -860,6 +911,8 @@ class NetworkIsolator:
                 f"{' '.join(c)} -> {o or rc}" for c, rc, o in real)
             self._mark_restore_failed(st, msg)   # continua ativo: restore() pode tentar de novo
             return IsolationResult(False, msg, done, [e[2] for e in real])
+        if st["backend"] == "netsh":
+            self._discard_fw_backup()   # import feito: backup não pode sobrar p/ próximo export
         st["state"] = "inactive"
         st["active"] = False
         st["last_error"] = ""
@@ -927,7 +980,7 @@ class NetworkIsolator:
             blocked, probe = self._windows_policy_blocked()
             if found:
                 return True, [*cmds, *probe]
-            if blocked and (self.dir / "fw_backup.wfw").exists():
+            if blocked and self._fw_backup.exists():
                 return True, [*cmds, *probe]   # política cortada + backup nosso: órfã provável
             if blocked:
                 # blockoutbound sem regra nossa e sem backup pode ser escolha do usuário:
@@ -973,6 +1026,8 @@ class NetworkIsolator:
                         "commands": res.commands}
             exists, cmds = self._probe_own_rules(st["backend"])
             if exists is False:
+                if st["backend"] == "netsh":
+                    self._discard_fw_backup()
                 st["state"] = "inactive"
                 st["active"] = False
                 st["last_error"] = "regras de isolamento não existiam mais no firewall"
@@ -991,6 +1046,10 @@ class NetworkIsolator:
                     "message": "sem estado ativo; órfãs não sondáveis neste backend",
                     "commands": cmds}
         if not exists:
+            if self.backend == "netsh":
+                # sem regra nossa e sem blockoutbound nosso: backup é obsoleto e
+                # quebraria o próximo export (netsh não sobrescreve).
+                self._discard_fw_backup()
             return {"ok": True, "action": "none", "message": "estado e firewall de acordo",
                     "commands": cmds}
         if self.require_admin and not is_admin():
@@ -1018,6 +1077,8 @@ class NetworkIsolator:
             self._mark_restore_failed(base, msg)
             return {"ok": False, "action": "orphan_remove_failed", "message": msg,
                     "commands": cmds}
+        if self.backend == "netsh":
+            self._discard_fw_backup()
         return {"ok": True, "action": "orphan_removed",
                 "message": "regras de isolamento sem estado ativo foram removidas",
                 "commands": cmds}

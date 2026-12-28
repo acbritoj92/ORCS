@@ -255,3 +255,74 @@ def test_windows_isolation_without_allowlist_still_blocks(tmp_path):
     cmds = flat(r)
     assert any("ORCS_ISOLATION_BLOCK_OUT_0" in c and "action=block" in c for c in cmds)
     assert not any("ORCS_ISOLATION_ALLOW_" in c and "add rule" in c for c in cmds)
+
+
+# ------------------------------------------------- fw_backup.wfw (validação Windows 0.9.0)
+class FakeNetsh:
+    """Simula o netsh real no ponto que quebrou: export NÃO sobrescreve."""
+
+    def __init__(self, fail_import=False):
+        self.commands = []
+        self.fail_import = fail_import
+        self.exports = 0
+
+    def run(self, cmd):
+        self.commands.append(list(cmd))
+        if cmd[:3] == ["netsh", "advfirewall", "export"]:
+            dest = Path(cmd[3])
+            if dest.exists():
+                return 1, "Cannot create a file when that file already exists"
+            self.exports += 1
+            dest.write_text(f"backup-{self.exports}")
+            return 0, "Ok."
+        if cmd[:3] == ["netsh", "advfirewall", "import"]:
+            if self.fail_import:
+                return 1, "import falhou"
+            return (0, "Ok.") if Path(cmd[3]).exists() else (1, "arquivo não encontrado")
+        if "firewallpolicy" in cmd:
+            return 0, "BlockInbound,AllowOutbound"
+        if "show" in cmd and "rule" in cmd:
+            return 1, "No rules match the specified criteria."
+        return 0, "Ok."
+
+
+def _win(tmp_path, runner):
+    return NetworkIsolator(tmp_path, os_name="windows", runner=runner,
+                           require_admin=False, spawn_failsafe=False)
+
+
+def test_windows_isolation_repeated_with_preexisting_backup(tmp_path):
+    """Regressão da validação v0.9.0: segundo isolamento morria no export
+    porque fw_backup.wfw do isolamento anterior continuava no disco."""
+    (tmp_path / "fw_backup.wfw").write_text("backup velho")
+    r = FakeNetsh()
+    i = _win(tmp_path, r)
+    assert i.isolate(timeout_s=120).ok
+    assert (tmp_path / "fw_backup.wfw").read_text() == "backup-1"   # substituído, não o velho
+    assert i.restore().ok
+    assert not (tmp_path / "fw_backup.wfw").exists()                # restore limpa o backup
+    # isolamento repetido: o ciclo inteiro de novo, sem erro de arquivo existente
+    assert i.isolate(timeout_s=120).ok
+    assert (tmp_path / "fw_backup.wfw").read_text() == "backup-2"
+    assert i.restore().ok
+    assert not list(tmp_path.glob("fw_backup*.wfw"))                # nem temporário sobra
+
+
+def test_windows_restore_failure_keeps_backup_for_retry(tmp_path):
+    r = FakeNetsh(fail_import=True)
+    i = _win(tmp_path, r)
+    assert i.isolate(timeout_s=120).ok
+    assert not i.restore().ok
+    assert (tmp_path / "fw_backup.wfw").exists(), "sem backup, blockoutbound tranca o dono"
+    r.fail_import = False
+    assert i.restore().ok
+    assert not (tmp_path / "fw_backup.wfw").exists()
+
+
+def test_windows_reconcile_discards_stale_backup(tmp_path):
+    (tmp_path / "fw_backup.wfw").write_text("órfão")
+    (tmp_path / "fw_backup.abc123.tmp.wfw").write_text("temporário órfão")
+    i = _win(tmp_path, FakeNetsh())
+    report = i.reconcile()
+    assert report["action"] == "none" and report["ok"]
+    assert not list(tmp_path.glob("fw_backup*.wfw"))
