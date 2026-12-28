@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "orcs"
 dynamic = ["version"]
-description = "Agente de segurança com IA para computador e notebook"
+description = "ORION CYBER SECURITY (ORCS) — agente de segurança com IA para computador e notebook"
 readme = "README.md"
 requires-python = ">=3.10"
 # Faixas seguras (piso testado, teto = próximo major); sincronizar com requirements.txt,

@@ -1,6 +1,6 @@
 # Roadmap
 
-Para onde o ORCS vai, na ordem em que faz sentido para um projeto experimental mantido por
+Para onde o ORION CYBER SECURITY (ORCS) vai, na ordem em que faz sentido para um projeto experimental mantido por
 uma pessoa. Sem datas prometidas: item sai da lista quando estiver testado, não quando o
 calendário mandar. O ponto de partida honesto é a seção
 [Limitações](README.md#limitações-leia-antes-de-confiar) do README — este roadmap é, em

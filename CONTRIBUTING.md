@@ -1,6 +1,6 @@
 # Como contribuir
 
-Obrigado pelo interesse. O ORCS é um projeto pessoal e experimental, mantido por uma pessoa
+Obrigado pelo interesse. O ORION CYBER SECURITY (ORCS) é um projeto pessoal e experimental, mantido por uma pessoa
 estudante, com poucas horas por semana. Contribuição boa aqui é a que vem com teste e com
 honestidade sobre limites — o projeto inteiro é construído em cima disso.
 

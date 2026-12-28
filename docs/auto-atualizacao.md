@@ -1,4 +1,4 @@
-# Auto-atualização do ORCS — desenho seguro (e por que ainda não existe)
+# Auto-atualização do ORION CYBER SECURITY (ORCS) — desenho seguro (e por que ainda não existe)
 
 **Estado atual (v0.11.0): não há auto-atualização.** O ORCS nunca baixa nem executa
 código novo sozinho. O que existe é `orcs update-check`: comando manual que consulta

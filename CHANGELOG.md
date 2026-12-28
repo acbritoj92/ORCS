@@ -1,9 +1,16 @@
 # Changelog
 
-Mudanças relevantes do ORCS, da mais recente para a mais antiga.
+Mudanças relevantes do ORION CYBER SECURITY (ORCS), da mais recente para a mais antiga.
 O formato segue, de forma simplificada, o [Keep a Changelog](https://keepachangelog.com/pt-BR/);
 as versões seguem [SemVer](https://semver.org/lang/pt-BR/) na medida do possível para um
 projeto experimental.
+
+## [Não lançado]
+
+### Alterado
+
+- Nome oficial do projeto: **ORION CYBER SECURITY**, sigla **ORCS** (repositório,
+  comando e caminhos continuam `ORCS`/`orcs`, sem quebrar links).
 
 ## [0.11.0] - 2026-12-28
 

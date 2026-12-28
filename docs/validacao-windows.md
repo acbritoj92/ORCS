@@ -1,4 +1,4 @@
-# Validação do instalador no Windows
+# Validação do instalador do ORION CYBER SECURITY (ORCS) no Windows
 
 O isolamento de rede no Windows nasceu só com comandos gerados e testados em
 modo simulado. Esta validação roda o instalador publicado num **Windows real**:

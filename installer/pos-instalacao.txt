@@ -1,4 +1,4 @@
-ORCS instalado em modo OBSERVACAO.
+ORION CYBER SECURITY (ORCS) instalado em modo OBSERVACAO.
 
 O ORCS so ALERTA: ele nao suspende processos nem corta a rede. Isso e de proposito: antes de ligar
 respostas automaticas ele precisa aprender o seu "normal" e voce precisa conferir os alertas.
