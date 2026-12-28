@@ -45,7 +45,12 @@ from dataclasses import dataclass, field
 from .netrules import NETWORK_RULES
 from .rules import Finding
 
-COUNTING_RULES = NETWORK_RULES | {"comando_ofuscado"}
+COUNTING_RULES = NETWORK_RULES | {"comando_ofuscado", "ip_reputacao_ruim"}
+# Feed de reputação (opt-in, dado de terceiro): soma pontos como sinal fraco
+# (gravidade 3 = 30, abaixo de qualquer limiar sozinho), mas NUNCA conta como a
+# "segunda regra distinta" que corrobora suspensão automática — feed envenenado
+# não pode transformar bloqueio de IP em suspensão de processo.
+NON_CORROBORATING_RULES = {"ip_reputacao_ruim"}
 POINTS = {5: 100, 4: 60, 3: 30}
 ESCALATE_SCORE = 150
 ESCALATE_WINDOW_S = 600.0
@@ -175,7 +180,7 @@ class Containment:
         """Segunda regra distinta, ou regra forte repetida em ciclos distintos — sempre do
         MESMO processo. Entrar num grupo por IP não corrobora ninguém."""
         seen = self._seen.get(identity, {})
-        if len(seen) >= 2:
+        if len([r for r in seen if r not in NON_CORROBORATING_RULES]) >= 2:
             return True
         return any(e.sev >= self._min_sev and len(cycles) >= 2 for e, cycles in seen.values())
 

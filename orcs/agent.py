@@ -95,6 +95,8 @@ class Agent:
                  alert_cooldown_s: float = SEEN_ALERT_COOLDOWN_S,
                  ia_cooldown_s: float = SEEN_IA_COOLDOWN_S,
                  ia_rescore_s: float = IA_RESCORE_S,
+                 reputation=None, reputation_feed_url: str | None = None,
+                 reputation_ttl_s: float | None = None,
                  clock=None):
         # clock monotônico injetável (teste do _seen); produção: time.monotonic.
         self._clock = clock or time.monotonic
@@ -118,6 +120,13 @@ class Agent:
             self.ransom = RansomwareMonitor(watch_dirs, state_dir=self.store.base)
             self.ransom.deploy_canaries()
             self.ransom.baseline()
+        # Feed de reputação: OPT-IN. Sem flag/ambiente, desligado e sem rede.
+        if reputation is not None:
+            self.reputation = reputation
+        else:
+            from . import reputation as _reputation
+            self.reputation = _reputation.from_config(
+                self.store.base, url=reputation_feed_url, ttl_s=reputation_ttl_s)
         self.det = Detector(self.store.base / "models")
         self.last_update = time.time()
         for ev in self.det.drain_events():     # modelo adulterado/forjado/sumido = alerta crítico
@@ -285,7 +294,8 @@ class Agent:
                 log.exception("learn_once: não consegui avaliar %s (pid %s); fora do baseline",
                               p.name, p.pid)
                 continue
-            if any(f.severity >= LEARN_EXCLUDE_SEVERITY for f in findings):
+            if any(f.severity >= LEARN_EXCLUDE_SEVERITY or f.rule == "ip_reputacao_ruim"
+                   for f in findings):
                 continue
             rows.append((p.name, features.vectorize(p)))
             per_name[name] = per_name.get(name, 0) + 1
@@ -477,9 +487,10 @@ class Agent:
         return alerts
 
     # ---------------------------------------------------------------- achados e contenção
-    @staticmethod
-    def _findings_for(p) -> list:
+    def _findings_for(self, p) -> list:
         found = rules.evaluate(p) + netrules.evaluate(p)
+        if self.reputation.enabled:
+            found += self.reputation.findings_for(p)
         for f in found:
             if not f.remotes and f.rule in netrules.NETWORK_RULES:
                 f.remotes = netrules._remotes(p)
@@ -505,7 +516,8 @@ class Agent:
         if entry is not None and now - entry[0] < self.seen_cooldown_s:
             return False
         alert_due = entry is None or now - entry[1] >= self.alert_cooldown_s
-        source = "rede" if f.rule in netrules.NETWORK_RULES and f.rule not in rules_names() else "regra"
+        source = "reputacao" if f.rule == "ip_reputacao_ruim" else \
+            ("rede" if f.rule in netrules.NETWORK_RULES and f.rule not in rules_names() else "regra")
         if alert_due:
             # _seen só depois de gravar: se o banco falhar, o achado volta no próximo ciclo.
             self.store.add_alert(source, f.rule, f.severity, f.pid, f.process, f.detail,
@@ -706,6 +718,9 @@ class Agent:
         if self._run_stage("restaurar_isolamento", self.isolator.restore_if_expired,
                            default=False, backoff_cap_s=60.0):
             log.warning("isolamento de rede expirou: rede restaurada")
+        if self.reputation.enabled:
+            self._run_stage("feed_reputacao", self.reputation.refresh,
+                            default=False, backoff_cap_s=3600.0)
         self.maybe_update()   # já blindado por dentro (relógio + backoff próprios)
 
     def run(self, interval: float = 5.0, learn_minutes: float = 0.0):
