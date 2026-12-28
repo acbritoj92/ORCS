@@ -19,7 +19,9 @@ from xml.sax.saxutils import escape as xml_escape
 
 from . import integrity
 from .audit import AuditLog
-from .isolation import CommandRunner, DryRunner, detect_platform, is_admin
+from .ipblock import IpBlocker, load_block_state
+from .isolation import (CommandRunner, DryRunner, NetworkIsolator, detect_platform, is_admin,
+                        load_isolation_state)
 from .signing import KeyRing, atomic_write
 
 UNIT_NAME = "orcs.service"
@@ -313,6 +315,68 @@ def install(spec: ServiceSpec, *, os_name: str | None = None, runner=None,
     return ServiceResult(True, "serviço instalado e iniciado", done, plan)
 
 
+def _firewall_restore_plan(spec: ServiceSpec, os_name: str) -> tuple[list, list]:
+    """Comandos de restauração do firewall para o ensaio (dry-run): só leitura do estado,
+    nada é executado nem gravado. Devolve (comandos, problemas)."""
+    home = Path(spec.home)
+    if not home.exists():
+        return [], []
+    cmds, problems = [], []
+    st, err = load_isolation_state(home / "isolation.json")
+    if err:
+        problems.append(f"estado de isolamento corrompido ({err}): a desinstalação real "
+                        "põe em quarentena e limpa as regras próprias")
+    elif st and st["active"]:
+        iso = NetworkIsolator(home, os_name=os_name, runner=DryRunner(), backend=st["backend"],
+                              require_admin=False, spawn_failsafe=False)
+        cmds += iso.plan_restore(len(st["allow"]), st["pf_was_enabled"], backend=st["backend"])
+    bst, berr = load_block_state(home / "ipblock.json")
+    if berr:
+        problems.append(f"estado de bloqueio de IPs corrompido ({berr}): a desinstalação "
+                        "real põe em quarentena e limpa as regras próprias")
+    elif bst and (bst["blocks"] or bst["pending"]):
+        blk = IpBlocker(home, os_name=os_name, runner=DryRunner(), require_admin=False,
+                        check_system=False, spawn_failsafe=False)
+        cmds += blk._plan_clear(bst)
+    return cmds, problems
+
+
+def _restore_firewall(spec: ServiceSpec, os_name: str, runner,
+                      require_admin: bool) -> tuple[list, list]:
+    """Restaura isolamento e bloqueios de IP (e remove órfãs). Devolve (comandos, falhas).
+
+    Ordem: isolamento primeiro — no Windows o restore importa o backup do firewall, o que
+    também desfaz regras de bloqueio criadas depois dele; o desbloqueio em seguida remove o
+    que tiver restado. Falha aqui NUNCA é varrida para debaixo do tapete: quem chama recusa
+    o purge, porque apagar o estado/backup com ``blockoutbound`` ativo tranca o dono fora.
+    """
+    home = Path(spec.home)
+    done, failures = [], []
+    iso = NetworkIsolator(home, os_name=os_name, runner=runner,
+                          require_admin=require_admin, spawn_failsafe=False)
+    res = iso.restore()
+    done += res.commands
+    if res.ok:
+        rec = iso.reconcile()          # regras órfãs sem estado também saem
+        done += rec["commands"]
+        if not rec["ok"]:
+            failures.append(f"isolamento: {rec['message']}")
+    else:
+        failures.append(f"isolamento: {res.message}")
+    blk = IpBlocker(home, os_name=os_name, runner=runner, require_admin=require_admin,
+                    check_system=False, spawn_failsafe=False)
+    bres = blk.unblock()
+    done += bres.commands
+    if bres.ok:
+        rec = blk.reconcile()
+        done += rec["commands"]
+        if not rec["ok"]:
+            failures.append(f"bloqueio de IPs: {rec['message']}")
+    else:
+        failures.append(f"bloqueio de IPs: {bres.message}")
+    return done, failures
+
+
 def uninstall(spec: ServiceSpec, *, os_name: str | None = None, runner=None,
               unit_dir: str | None = None, dry_run: bool = False, purge: bool = False,
               require_admin: bool = True) -> ServiceResult:
@@ -328,7 +392,10 @@ def uninstall(spec: ServiceSpec, *, os_name: str | None = None, runner=None,
                     ["schtasks", "/Delete", "/TN", WIN_TASK, "/F"]],
     }[os_name]
     if dry_run:
-        return ServiceResult(True, "ensaio: nada foi alterado", [list(c) for c in cmds], {str(path): b""})
+        fw_cmds, problems = _firewall_restore_plan(spec, os_name)
+        return ServiceResult(True, "ensaio: nada foi alterado",
+                             [list(c) for c in cmds] + fw_cmds, {str(path): b""},
+                             problems=problems)
     if require_admin and not is_admin():
         return ServiceResult(False, "precisa de administrador/root para remover o serviço")
     runner = runner or CommandRunner()
@@ -346,12 +413,26 @@ def uninstall(spec: ServiceSpec, *, os_name: str | None = None, runner=None,
     except FileNotFoundError:
         pass
     if os_name == "linux":
-        runner.run(["systemctl", "daemon-reload"])
+        reload_cmd = ["systemctl", "daemon-reload"]
+        runner.run(reload_cmd)
+        done.append(reload_cmd)
+    # Com o serviço parado (ninguém re-isola), devolve o firewall ao dono ANTES de qualquer
+    # purge: apagar estado/backup com isolamento ativo deixaria a rede cortada sem caminho
+    # de volta — no Windows, blockoutbound sem o .wfw para importar.
+    fw_done, failures = _restore_firewall(spec, os_name, runner, require_admin)
+    done += fw_done
+    if failures:
+        msg = ("serviço removido, mas a restauração do firewall falhou: "
+               + "; ".join(failures) + ". Estado e backup preservados em " + spec.home
+               + ("; purge NÃO executado" if purge else "")
+               + " — restaure o firewall e tente de novo")
+        return ServiceResult(False, msg, done, problems=failures)
     if purge:
         import shutil
         shutil.rmtree(spec.home, ignore_errors=True)
-    return ServiceResult(True, "serviço removido" + (" (estado apagado)" if purge else
-                                                     " (chaves e auditoria preservadas)"), done)
+    return ServiceResult(True, "serviço removido e firewall restaurado"
+                         + (" (estado apagado)" if purge else
+                            " (chaves e auditoria preservadas)"), done)
 
 
 def status(os_name: str | None = None, runner=None) -> ServiceResult:
