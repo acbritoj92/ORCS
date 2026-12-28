@@ -120,14 +120,31 @@ Além das regras por nome de processo, o agente olha o que cada processo FAZ na 
 | (regras antigas) | shell reverso na linha de comando, portas de backdoor, mineradores, programas de `/tmp` com rede |
 
 Nenhuma regra, sozinha, é prova. Quem decide cortar a rede é a **política de contenção**, que soma
-pontos de regras DIFERENTES sobre o mesmo alvo (um processo ou um IP remoto) numa janela de 2 min:
-gravidade 5 = 100 pontos, 4 = 60, 3 = 30. A mesma regra repetida não soma.
+pontos de regras DIFERENTES sobre o mesmo alvo (um processo, identificado por pid + instante de
+criação quando conhecido, ou um IP remoto) numa janela de 2 min:
+gravidade 5 = 100 pontos, 4 = 60, 3 = 30. A mesma regra repetida não soma pontos.
 
-| `--net-defense` | Isola a rede quando... | Suspende (com `--auto-respond`) |
+| `--net-defense` | Decide a contenção quando... | Suspende (com `--auto-respond`) |
 |---|---|---|
-| `off` | nunca | só gravidade 5 pelas regras antigas |
-| `balanced` (padrão) | >= 90 pontos: um achado crítico, ou gravidade 4 + 3, ou três de gravidade 3 | gravidade 5 |
-| `max` | >= 60 pontos: qualquer achado grave (4), ou dois de gravidade 3 | gravidade 4 ou mais |
+| `off` | nunca | nunca automaticamente pelas regras de rede |
+| `balanced` (padrão) | >= 90 pontos: um achado crítico, ou gravidade 4 + 3, ou três de gravidade 3 | gravidade 5 **corroborada** |
+| `max` | >= 60 pontos: qualquer achado grave (4), ou dois de gravidade 3 | gravidade 4 ou mais **corroborada** |
+
+**Suspensão exige corroboração.** Um único achado crítico (um `socat` proxy legítimo segurando um
+socket, um socket herdado de socket-activation) bloqueia o IP envolvido na resposta graduada e
+alerta, mas **não suspende o processo sozinho**. Suspender exige uma segunda regra distinta sobre o
+mesmo processo na janela, ou a regra forte persistindo em ciclos de observação distintos.
+
+**Grupo por IP não suspende inocentes.** Sinais de programas diferentes falando com o mesmo IP
+(CDN/proxy) podem bloquear **aquele IP** — e só ele —, mas nunca suspendem quem só entrou no grupo
+pelo IP, e a soma entre processos distintos nunca isola a rede inteira sozinha. Sem nenhum sinal
+grave (gravidade 4+) no grupo, sinais fracos de processos diferentes nem bloqueiam o IP. Só é
+suspenso quem tem evidência própria forte e corroborada, como acima.
+
+**Listener isolado só alerta.** Um programa suspeito escutando (`nc -l` de teste), sem IP remoto e
+sem corroboração, não isola a rede inteira nem suspende o processo. Se persistir em ciclos
+distintos, o processo é suspenso (com `--auto-respond`), ainda sem isolar tudo; isolar a partir de
+um listener exige corroboração de outra regra.
 
 Um sinal fraco sozinho (uma porta suspeita, um programa de `/tmp`) nunca isola, nem no `max`.
 Sem `--auto-isolate`, o agente só registra o alerta "isolamento recomendado".
@@ -136,12 +153,16 @@ Sem `--auto-isolate`, o agente só registra o alerta "isolamento recomendado".
 IP é caro; por isso a primeira resposta é **bloquear só os IPs envolvidos** (regras próprias, com
 prazo de 1 h por padrão, `--block-timeout`): o computador continua na rede e o invasor perde a
 conversa. A rede inteira só é isolada quando:
-- a evidência é forte (>= 150 pontos: ex. shell com conexão **e** `/dev/tcp` na linha de comando);
-- não há IP para bloquear (ex.: um shell "bind" escutando);
+- a evidência do **mesmo processo** é forte (>= 150 pontos: ex. shell com conexão **e** `/dev/tcp`
+  na linha de comando) — a soma de processos diferentes no mesmo IP não conta para isso;
+- não há IP para bloquear e há corroboração (ex.: shell "bind" escutando **e** outra regra sobre o
+  mesmo processo; listener isolado, sozinho, só alerta);
 - o mesmo alvo insiste: outro processo fala com um IP já bloqueado, o processo bloqueado aparece com
   outro IP, ou há mais de 3 IPs distintos em 10 min;
 - não foi possível bloquear (IP protegido, falha do firewall).
-`--net-response isolate` sempre isola tudo (comportamento anterior); `block` nunca isola tudo.
+`--net-response isolate` isola tudo a cada decisão (comportamento anterior), exceto listener
+isolado, que continua só alertando; `block` nunca isola tudo. Em todos os modos, a suspensão de
+processo continua exigindo corroboração própria, como acima.
 
 Quando o limite de isolamentos por hora é atingido, a decisão cai para bloqueio de IP (ou só alerta
 se não houver IP), nunca para "nada".
@@ -170,11 +191,15 @@ no início e acompanhe os alertas de fonte `rede` no painel.
 
 ## Resposta a incidentes
 
-- O modo automático **só suspende** (reversível) e só para severidade 5.
+- O modo automático **só suspende** (reversível), só para severidade 5 **corroborada** (segunda
+  regra distinta sobre o mesmo processo, ou a regra forte persistindo em ciclos distintos; no
+  `--net-defense max`, gravidade 4 corroborada também suspende). Um achado crítico isolado alerta
+  e, na resposta graduada, bloqueia o IP — não suspende o processo sozinho.
 - `kill` é sempre manual e pede confirmação.
 - Nunca age sobre processos críticos do sistema, sobre o próprio agente **nem sobre qualquer
   processo que o iniciou** (terminal, shell, sudo), e confere o nome do processo antes de agir
-  para não atingir outro programa que reaproveitou o mesmo PID.
+  para não atingir outro programa que reaproveitou o mesmo PID (quando o instante de criação do
+  processo é conhecido, ele também é conferido).
 - Toda ação fica registrada (`status`) e pode ser desfeita (`resume`, `restore-network`).
 
 ## Proteção do próprio agente

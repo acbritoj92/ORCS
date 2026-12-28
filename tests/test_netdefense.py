@@ -183,6 +183,7 @@ def test_evidence_must_be_about_the_same_target_and_recent():
     assert d is None                                                    # 60 pontos no IP: não basta no balanced
     d = c.observe([F("exe_apagado_com_rede", 4, pid=5, remotes=("203.0.113.9",))])
     assert d and d.isolate and "203.0.113.9" in d.remotes               # agora o IP soma 4+3+3
+    assert d.suspend == []          # grupo por IP nunca suspende quem só entrou pelo IP
     c2 = Containment("balanced", clock=clk, window_s=60, response="isolate")
     c2.observe([F("exe_apagado_com_rede", 4, pid=1)])
     clk.t += 61
@@ -208,10 +209,17 @@ def test_hourly_cap_blocks_isolation_and_expires():
 
 
 def test_suspend_list_by_mode():
+    # suspensão exige corroboração: segunda regra distinta sobre o mesmo processo
     fs = [F("shell_com_conexao", 5, pid=7, name="bash"), F("exe_apagado_com_rede", 4, pid=7, name="bash")]
     assert Containment("balanced", clock=Clock()).observe(fs).suspend == [(7, "bash")]
+    # sev5 isolado e, no max, sev4 isolado: decidem a rede, mas não suspendem ninguém
+    assert Containment("balanced", clock=Clock()).observe(
+        [F("shell_com_conexao", 5, pid=7, name="bash")]).suspend == []
     d = Containment("max", clock=Clock()).observe([F("exe_apagado_com_rede", 4, pid=8, name="k")])
-    assert d.suspend == [(8, "k")]
+    assert d.suspend == []
+    d = Containment("max", clock=Clock()).observe([F("exe_apagado_com_rede", 4, pid=8, name="k"),
+                                                  F("porta_suspeita", 3, pid=8, name="k")])
+    assert d.suspend == [(8, "k")]                                     # no max, 4 corroborado suspende
     d = Containment("balanced", clock=Clock()).observe([F("exe_apagado_com_rede", 4, pid=8, name="k"),
                                                        F("porta_suspeita", 3, pid=8, name="k")])
     assert d.isolate and d.suspend == []                               # no balanced só 5 é suspenso
@@ -247,9 +255,15 @@ def test_graduated_blocks_ips_first_and_escalates_when_evidence_is_strong():
 
 
 def test_graduated_without_ip_isolates_and_block_only_does_not():
-    f = [F("servico_oculto_escutando", 5, pid=3, name="nc")]
+    # evidência corroborada sem IP para bloquear: a graduada isola, a "block" só alerta
+    f = [F("servico_oculto_escutando", 5, pid=3, name="nc"), F("comando_ofuscado", 4, pid=3, name="nc")]
     assert Containment("balanced", clock=Clock()).observe(f).action == "isolate"
     assert Containment("balanced", clock=Clock(), response="block").observe(f).action == "alert"
+    # listener isolado (um nc -l de teste) nunca pula para isolamento total: só alerta
+    f = [F("servico_oculto_escutando", 5, pid=3, name="nc")]
+    for resp in ("graduated", "isolate", "block"):
+        d = Containment("balanced", clock=Clock(), response=resp).observe(f)
+        assert d.action == "alert" and d.suspend == [], resp
 
 
 def test_graduated_escalates_when_attacker_persists_or_pivots():
@@ -285,7 +299,9 @@ def test_hourly_cap_degrades_to_block_not_to_nothing():
     d = c.observe([F("shell_com_conexao", 5, pid=7, remotes=("203.0.113.9",)),
                    F("exe_apagado_com_rede", 4, pid=7, remotes=("203.0.113.9",))])
     assert d.action == "block" and "limite" in d.blocked_by
-    d = c.observe([F("servico_oculto_escutando", 5, pid=8)])
+    # corroborado e sem IP: o limite rebaixa o isolamento para alerta (listener isolado
+    # nem chegaria a isolar — é só alerta desde o início, sem passar pelo limite)
+    d = c.observe([F("servico_oculto_escutando", 5, pid=8), F("comando_ofuscado", 4, pid=8)])
     assert d.action == "alert" and "limite" in d.blocked_by
 
 

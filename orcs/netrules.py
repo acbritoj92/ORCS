@@ -13,6 +13,12 @@ Regras:
 
 Limite honesto: tráfego cifrado indistinguível do normal (um C2 em HTTPS para um site comum, sem
 periodicidade) não é visto por regra nenhuma daqui.
+
+Nenhum achado daqui, sozinho, suspende processo nem isola a rede: gravidade 5 isolada bloqueia o
+IP envolvido (resposta graduada) e alerta; suspensão e isolamento a partir de listener exigem
+corroboração na política de contenção (``containment``). Quando o coletor conhece o
+``create_time`` do processo, ele acompanha o achado para a contenção agrupar por
+(pid, create_time) e não confundir PID reaproveitado.
 """
 from __future__ import annotations
 
@@ -74,6 +80,14 @@ def _remotes(p: ProcInfo, kinds=("lan", "public")) -> tuple:
     return tuple(out[:10])
 
 
+def _tag(f: Finding, p: ProcInfo) -> Finding:
+    """Anexa a identidade forte (create_time) quando o coletor a conhece."""
+    create_time = getattr(p, "create_time", None)
+    if create_time is not None:
+        f.create_time = create_time
+    return f
+
+
 def evaluate(p: ProcInfo) -> list[Finding]:
     out: list[Finding] = []
     conns = p.conns or []
@@ -123,7 +137,7 @@ def evaluate(p: ProcInfo) -> list[Finding]:
             out.append(Finding("varredura_de_hosts", 4, p.pid, p.name,
                                f"{len(ips)} máquinas sondadas na porta {rp}", tuple(sorted(ips))[:10]))
             break
-    return out
+    return [_tag(f, p) for f in out]
 
 
 @dataclass

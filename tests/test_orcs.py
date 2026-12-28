@@ -172,10 +172,13 @@ def test_auto_respond_only_critical(tmp_path):
     time.sleep(0.4)
     try:
         ag.scan_once()
-        assert _stopped(crit.pid, True)   # sev 5
+        # Lote 1 (fogo amigo): sev 5 isolado, sem corroboração, só alerta —
+        # não suspende. Suspensão automática exige segunda regra distinta
+        # ou persistência (ver tests/test_containment_fogo_amigo.py).
+        assert _stopped(crit.pid, False, timeout=0.5)
         assert _stopped(mild.pid, False, timeout=0.5)   # sev 4: só alerta
         acts = s.recent_actions()
-        assert any(a[2] == "suspend(auto)" and a[3] == crit.pid for a in acts)
+        assert not any(a[2] == "suspend(auto)" for a in acts)
     finally:
         for q in (crit, mild):
             try:

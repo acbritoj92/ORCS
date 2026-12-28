@@ -22,7 +22,7 @@ PROTECTED_NAMES = {
 }
 PROTECTED_PIDS = {0, 1, 4}
 
-AUTO_MIN_SEVERITY = 5  # só ameaças críticas disparam suspensão automática
+AUTO_MIN_SEVERITY = 5  # piso de gravidade da suspensão automática (corroboração também é exigida)
 
 
 @dataclass
@@ -62,16 +62,32 @@ def _get(pid: int) -> psutil.Process | None:
         return None
 
 
-def suspend(pid: int, expected_name: str | None = None) -> ActionResult:
+def _identity_mismatch(p, expected_name, expected_create_time) -> str | None:
+    """Evita agir sobre outro programa que reaproveitou o mesmo PID: nome e, quando
+    conhecido, o instante de criação do processo precisam conferir."""
+    name = p.name()
+    if expected_name and name.lower() != expected_name.lower():
+        return f"PID agora pertence a '{name}', não '{expected_name}'"
+    if expected_create_time is not None:
+        try:
+            created = p.create_time()
+        except psutil.Error:
+            created = None
+        if created is not None and abs(created - expected_create_time) > 0.5:
+            return "PID reaproveitado por outro processo (create_time diferente)"
+    return None
+
+
+def suspend(pid: int, expected_name: str | None = None,
+            expected_create_time: float | None = None) -> ActionResult:
     p = _get(pid)
     if p is None:
         return ActionResult(False, "suspend", pid, "processo não existe mais")
     try:
         name = p.name()
-        # Evita agir sobre outro programa que reaproveitou o mesmo PID.
-        if expected_name and name.lower() != expected_name.lower():
-            return ActionResult(False, "suspend", pid,
-                                f"PID agora pertence a '{name}', não '{expected_name}'")
+        mismatch = _identity_mismatch(p, expected_name, expected_create_time)
+        if mismatch:
+            return ActionResult(False, "suspend", pid, mismatch)
         reason = _protected_reason(pid, name)
         if reason:
             return ActionResult(False, "suspend", pid, f"bloqueado: {reason}")
@@ -96,16 +112,17 @@ def resume(pid: int) -> ActionResult:
         return ActionResult(False, "resume", pid, "processo terminou")
 
 
-def kill(pid: int, expected_name: str | None = None, timeout: float = 3.0) -> ActionResult:
+def kill(pid: int, expected_name: str | None = None, timeout: float = 3.0,
+         expected_create_time: float | None = None) -> ActionResult:
     """Encerra o processo e seus filhos. Só deve ser chamado por decisão humana."""
     p = _get(pid)
     if p is None:
         return ActionResult(False, "kill", pid, "processo não existe mais")
     try:
         name = p.name()
-        if expected_name and name.lower() != expected_name.lower():
-            return ActionResult(False, "kill", pid,
-                                f"PID agora pertence a '{name}', não '{expected_name}'")
+        mismatch = _identity_mismatch(p, expected_name, expected_create_time)
+        if mismatch:
+            return ActionResult(False, "kill", pid, mismatch)
         reason = _protected_reason(pid, name)
         if reason:
             return ActionResult(False, "kill", pid, f"bloqueado: {reason}")
@@ -123,5 +140,13 @@ def kill(pid: int, expected_name: str | None = None, timeout: float = 3.0) -> Ac
         return ActionResult(True, "kill", pid, "processo já havia terminado")
 
 
-def should_auto_suspend(severity: int) -> bool:
-    return severity >= AUTO_MIN_SEVERITY
+def should_auto_suspend(severity: int, corroborated: bool = False) -> bool:
+    """Suspensão automática exige gravidade crítica E corroboração.
+
+    Um único achado de gravidade 5 (ex.: ``socat`` proxy legítimo segurando um socket, ou
+    socket herdado de socket-activation) nunca suspende sozinho: quem decide a corroboração
+    é a política de contenção (segunda regra distinta sobre o mesmo processo, ou a regra
+    forte persistindo em ciclos distintos), que entrega a lista ``Decision.suspend``.
+    Chamar só com a gravidade — sem corroboração comprovada — devolve False de propósito,
+    para nenhum caminho de alerta suspender processo por um sinal isolado."""
+    return corroborated and severity >= AUTO_MIN_SEVERITY

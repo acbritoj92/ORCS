@@ -23,6 +23,7 @@ class ProcInfo:
     n_threads: int
     remote_ports: list = field(default_factory=list)
     age_s: float = 0.0
+    create_time: float | None = None
     # (status, ip local, porta local, ip remoto, porta remota) de cada conexão inet
     conns: list = field(default_factory=list)
 
@@ -127,6 +128,7 @@ def snapshot_processes() -> list[ProcInfo]:
                 n_threads=int(i["num_threads"] or 0),
                 remote_ports=rports[:20],
                 age_s=max(0.0, now - (i["create_time"] or now)),
+                create_time=i["create_time"],
                 conns=detail,
             ))
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
