@@ -1,0 +1,75 @@
+name: Relatar um problema
+description: Algo não funcionou, alertou errado (falso positivo) ou deixou de alertar
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Obrigado pelo relato. Antes: confira as
+        [Limitações](https://github.com/acbritoj92/ORCS#limitações-leia-antes-de-confiar)
+        no README — Windows/macOS sem validação real e outros limites já estão documentados.
+        **Não cole** token do painel, chave privada nem linha de comando com senha/token.
+        Se for uma vulnerabilidade explorável, não detalhe aqui: fale antes com o autor
+        (veja o CONTRIBUTING).
+  - type: dropdown
+    id: tipo
+    attributes:
+      label: Tipo de problema
+      options:
+        - Não instala / não inicia
+        - Falso positivo (alertou ou agiu sobre programa legítimo)
+        - Falso negativo (não alertou o que devia)
+        - Rede bloqueada/isolada indevidamente, ou não restaurada
+        - Painel
+        - Outro
+    validations:
+      required: true
+  - type: input
+    id: versao
+    attributes:
+      label: Versão do ORCS
+      description: Saída de `python -m orcs --version`, ou a release/commit usado
+      placeholder: "ex.: 0.8.0"
+    validations:
+      required: true
+  - type: input
+    id: sistema
+    attributes:
+      label: Sistema operacional e Python
+      placeholder: "ex.: Ubuntu 24.04, Python 3.12 / Windows 11"
+    validations:
+      required: true
+  - type: input
+    id: comando
+    attributes:
+      label: Comando usado para rodar o agente
+      description: "Inclua as flags (ex.: --auto-respond, --auto-isolate, --watch). Troque caminhos pessoais por exemplos."
+      placeholder: "python -m orcs run --watch ~/Documentos"
+  - type: textarea
+    id: aconteceu
+    attributes:
+      label: O que aconteceu
+      description: Se foi falso positivo, qual programa foi atingido e o que ele estava fazendo. Se houve ação automática, qual (suspensão, bloqueio de IP, isolamento).
+    validations:
+      required: true
+  - type: textarea
+    id: esperado
+    attributes:
+      label: O que você esperava
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostico
+    attributes:
+      label: Saída do doctor / selftest
+      description: |
+        Cole a saída de `python -m orcs doctor` (e de `python -m orcs selftest`, se rodar).
+        Eles só leem; não mudam nada na máquina.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Alertas e ações relevantes
+      description: Trecho de `python -m orcs status` ou do painel, sem dados pessoais.
+      render: text

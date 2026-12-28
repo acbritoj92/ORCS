@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Limitações conhecidas (leia antes de relatar)
+    url: https://github.com/acbritoj92/ORCS#limitações-leia-antes-de-confiar
+    about: Windows/macOS sem validação real, sem feed de reputação e outros limites já documentados no README.
+  - name: Roadmap
+    url: https://github.com/acbritoj92/ORCS/blob/main/ROADMAP.md
+    about: O que já está planejado — e o que ficou fora de escopo por decisão.

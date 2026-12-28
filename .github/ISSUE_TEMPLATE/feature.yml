@@ -1,0 +1,49 @@
+name: Propor uma melhoria
+description: Ideia de funcionalidade ou de melhoria do que já existe
+title: "[ideia] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        O ORCS é um projeto experimental mantido por uma pessoa, com poucas horas por
+        semana. Ideia boa aqui é a que resolve um problema concreto sem prometer o que o
+        código não pode provar. Confira antes o
+        [ROADMAP](https://github.com/acbritoj92/ORCS/blob/main/ROADMAP.md): talvez já
+        esteja lá — ou esteja na lista do que ficou fora de escopo por decisão.
+  - type: textarea
+    id: problema
+    attributes:
+      label: Qual problema isso resolve?
+      description: Descreva a situação real, não só a funcionalidade. Quem sofre com isso hoje, e como?
+    validations:
+      required: true
+  - type: textarea
+    id: proposta
+    attributes:
+      label: O que você propõe?
+    validations:
+      required: true
+  - type: textarea
+    id: falso_positivo
+    attributes:
+      label: E o falso positivo?
+      description: |
+        Se a proposta envolve alertar, suspender processo, bloquear IP ou isolar rede:
+        qual programa legítimo isso pegaria por engano, e como a proposta evita isso?
+        Se não envolve, escreva "não se aplica".
+    validations:
+      required: true
+  - type: dropdown
+    id: ajuda
+    attributes:
+      label: Você consegue ajudar a implementar ou testar?
+      options:
+        - Consigo implementar (com teste)
+        - Consigo testar na minha máquina (diga o sistema abaixo)
+        - Só a ideia mesmo
+  - type: input
+    id: sistema
+    attributes:
+      label: Seu sistema, se puder testar
+      placeholder: "ex.: Windows 11 (VM limpa), Ubuntu 24.04"
