@@ -9,6 +9,25 @@ from dataclasses import dataclass, field, asdict
 import psutil
 
 
+# Teto da linha de comando guardada em memória. 500 escondia padrão no fim da
+# linha (pool do minerador, payload codificado); 4000 com head+tail preserva o
+# começo (programa/flags) e o fim (destino/payload). Privacidade: a cmdline vive
+# só no snapshot em memória — o que persiste é o ``detail`` das regras, já
+# redigido e truncado em 120 chars (ver rules.redact_secrets).
+CMDLINE_MAX = 4000
+
+
+def truncate_cmdline(cmd: str, limit: int = CMDLINE_MAX) -> str:
+    """Corta mantendo cabeça e cauda: padrão escondido atrás de enchimento no
+    meio continua visível nas duas pontas que as regras olham."""
+    if len(cmd) <= limit:
+        return cmd
+    marker = " …[truncado]… "
+    head = (limit - len(marker)) * 3 // 4
+    tail = limit - len(marker) - head
+    return cmd[:head] + marker + cmd[-tail:]
+
+
 @dataclass
 class ProcInfo:
     pid: int
@@ -26,6 +45,14 @@ class ProcInfo:
     create_time: float | None = None
     # (status, ip local, porta local, ip remoto, porta remota) de cada conexão inet
     conns: list = field(default_factory=list)
+    ppid: int | None = None        # pai do processo (identidade/contexto; ver identity.py)
+    # O SO negou parte da inspeção (exe/cmdline/usuário vieram None do psutil).
+    # É sinal para agregar/contar, NÃO alerta por processo: processo de sistema
+    # de outro usuário é comum e alertar cada um seria ruído. Processo cuja
+    # inspeção falha por inteiro (exceção) continua fora do snapshot — incluí-lo
+    # com tudo zerado poluiria a IA e mudaria a contagem; o parcial, esse sim,
+    # entra sinalizado em vez de fingir que é um processo vazio comum.
+    access_denied: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -99,38 +126,47 @@ def _conns_of(p, by_pid):
             return []
 
 
+def _proc_from_info(i: dict, conns, now: float) -> ProcInfo:
+    """Monta o ProcInfo a partir do dict do psutil. Separado para ser testável
+    sem processo real. ``None`` num atributo = o psutil negou acesso àquele
+    atributo (ad_value); vazio (``""``/``[]``) é processo sem exe/cmdline mesmo
+    (ex.: thread de kernel) — só o primeiro marca ``access_denied``."""
+    remotes = {c.raddr.ip for c in conns if c.raddr}
+    detail = [(str(c.status), c.laddr.ip if c.laddr else "", c.laddr.port if c.laddr else 0,
+               c.raddr.ip if c.raddr else "", c.raddr.port if c.raddr else 0)
+              for c in conns[:300]]
+    rports = sorted({c.raddr.port for c in conns if c.raddr})
+    return ProcInfo(
+        pid=i["pid"],
+        name=i["name"] or "",
+        exe=i["exe"] or "",
+        cmdline=truncate_cmdline(" ".join(i["cmdline"] or [])),
+        username=i["username"] or "",
+        cpu=float(i["cpu_percent"] or 0.0),
+        mem_pct=float(i["memory_percent"] or 0.0),
+        n_conns=len(conns),
+        n_remote_ips=len(remotes),
+        n_threads=int(i["num_threads"] or 0),
+        remote_ports=rports[:100],
+        age_s=max(0.0, now - (i["create_time"] or now)),
+        create_time=i["create_time"],
+        conns=detail,
+        ppid=i.get("ppid"),
+        access_denied=any(i.get(k) is None for k in ("exe", "cmdline", "username")),
+    )
+
+
 def snapshot_processes() -> list[ProcInfo]:
-    """Tira uma foto dos processos. Ignora os que somem ou negam acesso."""
+    """Tira uma foto dos processos. Ignora os que somem; os parcialmente
+    negados entram com ``access_denied=True`` (ver ProcInfo)."""
     now = time.time()
     out: list[ProcInfo] = []
     by_pid = _conns_by_pid()
     attrs = ["pid", "name", "exe", "cmdline", "username", "cpu_percent",
-             "memory_percent", "num_threads", "create_time"]
+             "memory_percent", "num_threads", "create_time", "ppid"]
     for p in psutil.process_iter(attrs):
         try:
-            i = p.info
-            conns = _conns_of(p, by_pid)
-            remotes = {c.raddr.ip for c in conns if c.raddr}
-            detail = [(str(c.status), c.laddr.ip if c.laddr else "", c.laddr.port if c.laddr else 0,
-                       c.raddr.ip if c.raddr else "", c.raddr.port if c.raddr else 0)
-                      for c in conns[:300]]
-            rports = sorted({c.raddr.port for c in conns if c.raddr})
-            out.append(ProcInfo(
-                pid=i["pid"],
-                name=i["name"] or "",
-                exe=i["exe"] or "",
-                cmdline=" ".join(i["cmdline"] or [])[:500],
-                username=i["username"] or "",
-                cpu=float(i["cpu_percent"] or 0.0),
-                mem_pct=float(i["memory_percent"] or 0.0),
-                n_conns=len(conns),
-                n_remote_ips=len(remotes),
-                n_threads=int(i["num_threads"] or 0),
-                remote_ports=rports[:20],
-                age_s=max(0.0, now - (i["create_time"] or now)),
-                create_time=i["create_time"],
-                conns=detail,
-            ))
+            out.append(_proc_from_info(p.info, _conns_of(p, by_pid), now))
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
     return out
