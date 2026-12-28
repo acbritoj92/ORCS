@@ -5,7 +5,7 @@ O formato segue, de forma simplificada, o [Keep a Changelog](https://keepachange
 as versões seguem [SemVer](https://semver.org/lang/pt-BR/) na medida do possível para um
 projeto experimental.
 
-## [0.9.0] — não lançado (em preparação)
+## [0.9.0] - 2026-12-28
 
 Rodada de endurecimento depois de uma revisão técnica completa do código. O foco não foi
 detecção nova: foi fechar frestas de falso positivo, de estado e de aprendizado, e deixar o
