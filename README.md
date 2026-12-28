@@ -2,8 +2,8 @@
 
 [![Testes](https://github.com/acbritoj92/ORCS/actions/workflows/tests.yml/badge.svg)](https://github.com/acbritoj92/ORCS/actions/workflows/tests.yml)
 
-**ORION CYBER SECURITY**, sigla **ORCS**. Agente experimental de detecção comportamental, monitor de ransomware e contenção de rede,
-em Python.** Projeto pessoal, em desenvolvimento ativo.
+**ORION CYBER SECURITY**, sigla **ORCS** — agente experimental de detecção comportamental,
+monitor de ransomware e contenção de rede, em Python. Projeto pessoal, em desenvolvimento ativo.
 
 Ele observa processos e conexões, aprende o "normal" da máquina (IsolationForest), vigia
 pastas contra criptografia em massa e, quando a evidência é forte, pode suspender o processo
