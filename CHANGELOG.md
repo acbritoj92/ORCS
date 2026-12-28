@@ -5,6 +5,43 @@ O formato segue, de forma simplificada, o [Keep a Changelog](https://keepachange
 as versões seguem [SemVer](https://semver.org/lang/pt-BR/) na medida do possível para um
 projeto experimental.
 
+## [0.11.0] - 2026-12-28
+
+### Adicionado
+
+- **Rotação do log de auditoria** sem quebrar a cadeia HMAC: o segmento ativo
+  (`audit.log`) rotaciona por tamanho (padrão 5 MB) ou idade (90 dias) para
+  `audit.log.1`, `.2`..., com retenção com teto (5 segmentos / 365 dias, ≈30 MB).
+  Numeração e cadeia não reiniciam: o segmento novo abre com marcador
+  `audit_segment_start` encadeado no MAC anterior, registrando motivo e a âncora
+  de cada trecho podado pela retenção. `audit verify` valida todos os segmentos
+  retidos como uma cadeia só (adulterar ou apagar um rotacionado é detectado) e
+  `orcs audit rotate` rotaciona na hora. Configuração por `ORCS_AUDIT_MAX_BYTES`,
+  `ORCS_AUDIT_MAX_AGE_DAYS`, `ORCS_AUDIT_KEEP_SEGMENTS` e
+  `ORCS_AUDIT_RETENTION_DAYS` (0 desliga cada critério). Limite honesto: conteúdo
+  podado não volta e âncora externa anterior à poda não confere mais — o `verify`
+  aponta isso em vez de fingir que conferiu. A trava de escrita saiu do arquivo do
+  log para um `audit.lock` próprio, para a renomeação da rotação não abrir corrida
+  entre escritores.
+- **Feed de reputação de IPs opt-in, desligado por padrão**: sem feed embutido nem
+  URL padrão — só baixa se o dono configurar `run --reputation-feed URL` ou
+  `ORCS_REPUTATION_FEED_URL` (https; http só em loopback; `file://` local). Cache
+  local com TTL (padrão 24 h), formato texto um IP/CIDR por linha. IP do feed gera
+  sinal fraco (gravidade 3): alerta e soma 30 pontos na contenção, abaixo de
+  qualquer limiar sozinho — nunca bloqueia/isola só pelo feed, e nem conta como
+  corroboração para suspensão automática; só com outra regra a contenção existente
+  pode agir. Falha de rede/feed quebrado/cache vencido = nenhum sinal novo, só log
+  (lista velha é descartada). Entradas privadas/loopback/reservadas e redes largas
+  demais são descartadas na leitura (feed envenenado não marca a rede local).
+  Comandos `orcs reputation status|update|check IP`. Qualidade da lista é de quem
+  escolheu a fonte; o ORCS não endossa feed nenhum.
+- **`orcs update-check`**: comando manual que consulta a API pública de releases do
+  GitHub e só informa se há versão nova, com o link. Não baixa nem executa nada e
+  nada roda sozinho no agente. Auto-atualização do software continua **não
+  implementada de propósito** (sem chave de assinatura de release nem assinatura de
+  código, seria um canal de execução remota); o desenho seguro completo e os
+  pré-requisitos estão em `docs/auto-atualizacao.md`.
+
 ## [0.10.0] - 2026-12-28
 
 ### Adicionado

@@ -27,7 +27,9 @@ grande parte, ela virando trabalho.
       o agente custa na máquina de quem usa.
 - [ ] Corpus maior de falsos positivos reais (backup, sincronização, IDE, `git checkout`,
       torrent, ferramentas de administração) como testes negativos permanentes.
-- [ ] Rotação do log de auditoria com teto de tamanho, sem quebrar a cadeia de verificação.
+- [x] Rotação do log de auditoria com teto de tamanho/idade e retenção, sem quebrar a
+      cadeia de verificação (v0.11.0): segmentos encadeados por marcador HMAC, `audit
+      verify` valida todos os retidos e a poda registra a âncora do trecho removido.
 - [ ] Política de segurança pública (canal privado para vulnerabilidade) e dependências
       travadas com hash; ações do CI pinadas por SHA.
 - [ ] Assinatura de código do instalador, quando houver usuários reais que justifiquem o
@@ -35,8 +37,10 @@ grande parte, ela virando trabalho.
 
 ## Depois — detecção e arquitetura
 
-- [ ] Feed de reputação de IPs (com fonte aberta e cache local), sem transformar o agente em
-      dependente de nuvem para funcionar.
+- [x] Feed de reputação de IPs **opt-in** (v0.11.0): desligado por padrão, URL definida
+      pelo dono (sem feed embutido), cache local com TTL, falha sem sinal novo e sinal
+      fraco que nunca decide contenção sozinho. O agente não depende de nuvem: sem
+      configuração, nenhuma requisição é feita.
 - [ ] Base de ataques reais para validar detecção e, um dia, teste de intrusão independente.
       Hoje o modelo aprende só o "normal" da máquina e o recall não é medido — isso está
       declarado no README e continua verdade até este item sair.
@@ -46,7 +50,9 @@ grande parte, ela virando trabalho.
       como reserva), para detectar antes de mais arquivos serem afetados. Mesmo assim:
       **não substitui backup**, e isso não muda.
 - [ ] Auto-atualização do próprio software, assinada e com volta atrás — hoje só o modelo se
-      atualiza.
+      atualiza. Desenho seguro e pré-requisitos (chave de release offline, assinatura de
+      código, manifesto assinado, rollback) em [docs/auto-atualizacao.md](docs/auto-atualizacao.md);
+      enquanto eles não existirem, só o `orcs update-check` manual (informa, não baixa nada).
 - [x] Análise local de URL/e-mail suspeito sob demanda (`orcs phishing`, v0.10.0):
       heurísticas explicáveis, sem rede e sem feed externo. Não é proteção em tempo real
       de caixa de entrada/navegador, e o ORCS continua sem se anunciar como anti-phishing

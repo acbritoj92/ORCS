@@ -290,6 +290,69 @@ def _light_commands(args) -> int:
     if args.cmd == "phishing":
         return _phishing_cmd(args, home)
 
+    if args.cmd == "update-check":
+        from . import updatecheck
+        try:
+            info = updatecheck.check()
+        except updatecheck.UpdateCheckError as e:
+            print(f"FALHOU: {e}", file=sys.stderr)
+            return EXIT_FAIL
+        if args.json:
+            print(json.dumps(info.as_dict(), ensure_ascii=False, indent=2))
+        elif info.update_available:
+            print(f"versão nova disponível: {info.latest} (instalada: {info.current})")
+            if info.url:
+                print(f"release: {info.url}")
+            print("nada foi baixado nem executado: baixe manualmente e confira o "
+                  "hash SHA-256 publicado na release antes de instalar.")
+        else:
+            print(f"você está na versão mais recente publicada ({info.current})")
+        return EXIT_OK
+
+    if args.cmd == "reputation":
+        from . import reputation
+        try:
+            feed = reputation.from_config(
+                home, url=getattr(args, "feed", None),
+                ttl_s=(args.ttl_hours * 3600 if getattr(args, "ttl_hours", None) else None))
+        except reputation.ReputationError as e:
+            print(f"FALHOU: {e}", file=sys.stderr)
+            return EXIT_USAGE
+        if args.reputation_cmd == "status":
+            st = feed.status()
+            if args.json:
+                print(json.dumps(st, ensure_ascii=False, indent=2))
+            elif not st["enabled"]:
+                print("feed de reputação: DESLIGADO (padrão). Para ligar, configure "
+                      "--reputation-feed URL no run ou ORCS_REPUTATION_FEED_URL.")
+            else:
+                print(f"feed de reputação: ligado ({st['source_host']}), "
+                      f"{st['entries']} IP(s)/rede(s) em cache, TTL {st['ttl_s'] / 3600:.0f}h"
+                      + (", cache vencido/sem lista" if st["expired"] else "")
+                      + (f"; última falha: {st['last_error']}" if st["last_error"] else ""))
+            return EXIT_OK
+        if not feed.enabled:
+            print("FALHOU: feed de reputação desligado; configure --feed URL ou "
+                  "ORCS_REPUTATION_FEED_URL (opt-in, sem feed embutido)", file=sys.stderr)
+            return EXIT_FAIL
+        if args.reputation_cmd == "update":
+            if feed.refresh(force=True):
+                st = feed.status()
+                print(f"OK: feed renovado, {st['entries']} IP(s)/rede(s) de {st['source_host']}")
+                return EXIT_OK
+            print(f"FALHOU: não renovei o feed ({feed.last_error}); nenhum sinal novo será gerado",
+                  file=sys.stderr)
+            return EXIT_FAIL
+        # check IP
+        feed.refresh()
+        listed = feed.contains(args.ip)
+        if args.json:
+            print(json.dumps({"ip": args.ip, "listed": listed, **feed.status()},
+                             ensure_ascii=False, indent=2))
+        else:
+            print(f"{args.ip}: {'CONSTA do feed (sinal fraco, não é prova sozinho)' if listed else 'não consta do feed'}")
+        return EXIT_OK
+
     if args.cmd == "keys":
         from .signing import KeyRing
         ring = KeyRing(home / "keys")
@@ -325,10 +388,17 @@ def _light_commands(args) -> int:
         log = AuditLog(home)
         if args.audit_cmd == "verify":
             rep = log.verify(anchor=args.anchor)
-            print(f"{'OK' if rep.ok else 'ADULTERADO'}: {rep.entries} entradas válidas")
+            print(f"{'OK' if rep.ok else 'ADULTERADO'}: {rep.entries} entradas válidas "
+                  f"em {rep.segments} segmento(s)")
             for p in rep.problems:
                 print("  ", p)
             return EXIT_OK if rep.ok else EXIT_FAIL
+        if args.audit_cmd == "rotate":
+            marker = log.rotate()
+            print("OK: log rotacionado; novo segmento iniciado "
+                  f"(marcador {marker['i']}, anterior {marker['data']['previous_head']})"
+                  if marker else "nada a rotacionar: o segmento ativo está vazio")
+            return EXIT_OK
         if args.audit_cmd == "anchor":
             print(log.anchor())
             return EXIT_OK
@@ -492,6 +562,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="IPs que continuam liberados no isolamento automático")
     r.add_argument("--isolate-timeout", type=_timeout, default=900, metavar="SEG",
                    help="duração do isolamento automático (padrão 900)")
+    r.add_argument("--reputation-feed", metavar="URL",
+                   help="OPT-IN: URL (https) de feed de reputação de IPs escolhido por você; "
+                        "sem isto (e sem ORCS_REPUTATION_FEED_URL) o feed fica desligado")
+    r.add_argument("--reputation-ttl-hours", type=_float_range(1, 720, "--reputation-ttl-hours"),
+                   metavar="H", help="validade do cache do feed em horas (padrão 24)")
 
     bk = add("block", help="bloqueia só estes IPs (a máquina continua na rede)")
     bk.add_argument("ips", nargs="+", metavar="IP")
@@ -550,6 +625,8 @@ def build_parser() -> argparse.ArgumentParser:
     aus = au.add_subparsers(dest="audit_cmd", required=True)
     av = aus.add_parser("verify", parents=[common], help="verifica a cadeia de hashes")
     av.add_argument("--anchor", help="âncora guardada antes (detecta corte do final do log)")
+    aus.add_parser("rotate", parents=[common],
+                   help="rotaciona o log agora (a cadeia continua no segmento novo)")
     aus.add_parser("anchor", parents=[common],
                    help="imprime a âncora atual (guarde fora deste computador)")
     at = aus.add_parser("tail", parents=[common], help="mostra as últimas entradas")
@@ -614,8 +691,30 @@ def build_parser() -> argparse.ArgumentParser:
                     help="se suspeito/phishing, registra alerta no banco do ORCS")
     ph.add_argument("--json", action="store_true", help="saída em JSON")
 
-    add("scan", help="uma varredura única")
+    rp = sub.add_parser("reputation",
+                        help="feed de reputação de IPs (opt-in, desligado por padrão)")
+    rps = rp.add_subparsers(dest="reputation_cmd", required=True)
+    for nome, ajuda in (("status", "mostra se o feed está ligado e o estado do cache"),
+                        ("update", "baixa o feed agora e renova o cache")):
+        x = rps.add_parser(nome, parents=[common], help=ajuda)
+        x.add_argument("--feed", metavar="URL", help="URL do feed (senão, ORCS_REPUTATION_FEED_URL)")
+        x.add_argument("--ttl-hours", type=_float_range(1, 720, "--ttl-hours"), metavar="H")
+        x.add_argument("--json", action="store_true", help="saída em JSON")
+    rc = rps.add_parser("check", parents=[common], help="este IP consta do feed?")
+    rc.add_argument("ip", metavar="IP")
+    rc.add_argument("--feed", metavar="URL", help="URL do feed (senão, ORCS_REPUTATION_FEED_URL)")
+    rc.add_argument("--ttl-hours", type=_float_range(1, 720, "--ttl-hours"), metavar="H")
+    rc.add_argument("--json", action="store_true", help="saída em JSON")
+
+    scn = add("scan", help="uma varredura única")
+    scn.add_argument("--reputation-feed", metavar="URL",
+                     help="OPT-IN: URL (https) de feed de reputação de IPs (ver run)")
+    scn.add_argument("--reputation-ttl-hours", type=_float_range(1, 720, "--reputation-ttl-hours"),
+                     metavar="H", help="validade do cache do feed em horas (padrão 24)")
     add("update", help="força tentativa de atualização do modelo")
+    uc = add("update-check",
+             help="só informa se há versão nova do ORCS (não baixa nem executa nada)")
+    uc.add_argument("--json", action="store_true", help="saída em JSON")
     add("rollback", help="volta ao modelo anterior")
     add("status", help="mostra versão do modelo e últimos alertas")
 
@@ -630,7 +729,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 _LIGHT = ("keys", "integrity", "audit", "supervise", "service", "dashboard",
           "block", "unblock", "blocks", "notify-test", "doctor", "selftest", "report",
-          "canary-reset", "phishing")
+          "canary-reset", "phishing", "reputation", "update-check")
 
 
 def _dispatch(args) -> int:
@@ -662,6 +761,9 @@ def _dispatch(args) -> int:
                notifier=Notifier(enabled=args.cmd == "run" and not getattr(args, "no_notify", False)),
                block_timeout_s=getattr(args, "block_timeout", 3600),
                isolate_allow=getattr(args, "isolate_allow", []) or [],
+               reputation_feed_url=getattr(args, "reputation_feed", None),
+               reputation_ttl_s=(args.reputation_ttl_hours * 3600
+                                 if getattr(args, "reputation_ttl_hours", None) else None),
                scan_interval_s=getattr(args, "interval", 5.0))
 
     if args.cmd == "learn":

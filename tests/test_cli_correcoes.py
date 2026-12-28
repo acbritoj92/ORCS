@@ -292,11 +292,11 @@ def test_dependencias_com_faixas_e_sincronizadas():
         assert ">=" in dep and "<" in dep, f"sem faixa segura: {dep}"
 
 
-def test_versao_0_10_0_sincronizada():
+def test_versao_0_11_0_sincronizada():
     from orcs import __version__
-    assert __version__ == "0.10.0"
+    assert __version__ == "0.11.0"
     iss = (ROOT / "installer" / "orcs.iss").read_text()
-    assert re.search(r'#define AppVer "0\.10\.0"', iss)
+    assert re.search(r'#define AppVer "0\.11\.0"', iss)
     p = subprocess.run([sys.executable, "-m", "orcs", "--version"], cwd=ROOT,
                        capture_output=True, text=True, timeout=60)
-    assert p.returncode == 0 and p.stdout.strip() == "orcs 0.10.0"
+    assert p.returncode == 0 and p.stdout.strip() == "orcs 0.11.0"

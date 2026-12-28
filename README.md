@@ -67,8 +67,9 @@ python -m orcs service install --dry-run --watch ~/Documentos --auto-respond
 sudo python -m orcs service install --watch ~/Documentos --auto-respond
 python -m orcs service status | uninstall [--purge]
 python -m orcs integrity verify           # o código confere com o manifesto assinado?
-python -m orcs audit verify               # a trilha de auditoria foi adulterada?
+python -m orcs audit verify               # a trilha de auditoria foi adulterada? (todos os segmentos)
 python -m orcs audit anchor               # âncora a guardar FORA deste computador
+python -m orcs audit rotate               # rotaciona o log agora (a cadeia continua)
 python -m orcs keys list | export | trust ARQUIVO.pub
 
 python -m orcs dashboard                  # painel no navegador (somente leitura)
@@ -81,6 +82,11 @@ python -m orcs blocks | unblock [IP...]            # lista / remove bloqueios
 python -m orcs phishing https://exemplo.com/login  # analisa URL suspeita (sem acessar)
 python -m orcs phishing --eml suspeito.eml         # analisa arquivo .eml
 python -m orcs phishing --texto                    # lê texto colado (Ctrl+D encerra)
+
+python -m orcs reputation status                   # feed de reputação: desligado por padrão
+python -m orcs run --reputation-feed https://exemplo.org/lista.txt   # OPT-IN, URL sua
+python -m orcs reputation check 203.0.113.9        # este IP consta do feed configurado?
+python -m orcs update-check                        # só informa se há versão nova (não baixa nada)
 ```
 
 Dados ficam em `~/.orcs/` (ou em `$ORCS_HOME`), com permissão 0700.
@@ -250,10 +256,18 @@ arquivos ou apagar o rastro. Quatro camadas:
    agente com `python -I -X pycache_prefix=...`: sem `PYTHONPATH`, sem `LD_PRELOAD`, sem ler
    `.pyc` de dentro da árvore. Reverifica o código periodicamente: política `stop` (padrão) derruba
    o agente; `alert` só avisa. Em ambas, código adulterado nunca é reiniciado.
-4. **Auditoria à prova de adulteração.** Alertas, ações, verdictos e eventos do supervisor entram
-   num log em cadeia (HMAC). Editar, apagar do meio, reordenar ou inserir entradas é detectado.
-   Cortar o **final** do arquivo não é detectável sozinho: guarde a `audit anchor` em outro lugar
-   e passe-a a `audit verify --anchor`.
+4. **Auditoria à prova de adulteração, com rotação.** Alertas, ações, verdictos e eventos do
+   supervisor entram num log em cadeia (HMAC). Editar, apagar do meio, reordenar ou inserir
+   entradas é detectado. Cortar o **final** do arquivo não é detectável sozinho: guarde a
+   `audit anchor` em outro lugar e passe-a a `audit verify --anchor`. O log rotaciona por
+   tamanho (padrão 5 MB) ou idade do segmento (90 dias) para `audit.log.1`, `.2`... sem
+   reiniciar a numeração nem a cadeia: o segmento novo abre com um marcador encadeado no MAC
+   anterior, `audit verify` valida todos os segmentos retidos como uma cadeia só, e a retenção
+   (5 segmentos / 365 dias, teto de disco de ≈30 MB) registra a âncora de cada trecho podado
+   nesse marcador. Limite honesto: o conteúdo podado não volta, e uma âncora externa anterior
+   à poda não confere mais — o `verify` diz isso em vez de fingir que conferiu. Ajuste por
+   `ORCS_AUDIT_MAX_BYTES`, `ORCS_AUDIT_MAX_AGE_DAYS`, `ORCS_AUDIT_KEEP_SEGMENTS` e
+   `ORCS_AUDIT_RETENTION_DAYS` (0 desliga cada critério).
 
 **Serviço:** `service install` copia só o necessário para `/opt/orcs`, ajusta dono e permissões,
 cria a chave local, assina o manifesto, grava o arquivo do serviço e o inicia. Recusa instalar se a
@@ -288,7 +302,7 @@ somente leitura e o modelo é só verificado, nunca carregado.
 Limites: qualquer programa rodando com o **seu** usuário pode ler o token do terminal ou o cookie do
 navegador. É um painel local, não um serviço de rede: não o exponha por túnel ou proxy.
 
-## Como a auto-atualização funciona
+## Como a auto-atualização do modelo funciona
 
 Depois de alertas, o agente tenta retreinar. O candidato é treinado no baseline antigo e
 validado no trecho mais recente (split temporal, sem vazamento entre treino e teste), e só
@@ -347,6 +361,38 @@ phishing bem feito, em domínio limpo, pode passar. Não substitui o filtro de e
 seu provedor, antivírus nem conferir o domínio antes de digitar senha. Na dúvida, não
 clique: abra o site/app oficial por conta própria.
 
+## Feed de reputação de IPs (opt-in) e `update-check`
+
+**Desligado por padrão, sem feed embutido.** O ORCS só consulta um feed de reputação se
+você configurar a URL: `run --reputation-feed https://...` ou `ORCS_REPUTATION_FEED_URL`.
+Formato: texto com um IP ou CIDR por linha, como as listas abertas comuns. A lista fica
+em cache local com TTL (padrão 24 h, `--reputation-ttl-hours`).
+
+O desenho é de desconfiança do próprio feed, porque lista de terceiro pode estar errada
+ou envenenada:
+
+- IP do feed gera **sinal fraco** (gravidade 3, 30 pontos): alerta e soma na contenção,
+  mas está abaixo de qualquer limiar sozinho — **nunca isola nem bloqueia só pelo feed**.
+  Só com corroboração de outra regra a contenção existente pode agir, e o feed nem conta
+  como corroboração para suspensão automática de processo.
+- **Falha = nenhum sinal novo**: sem rede, feed quebrado/vazio ou cache vencido sem
+  renovação, a lista é descartada e fica só o log. Nada de bloquear com lista velha.
+- Entradas privadas/loopback/reservadas e redes largas demais (`/0`–`/15`) são
+  descartadas na leitura: um feed envenenado não marca a sua rede local nem a internet
+  inteira como suspeita. Só `https://` (http só em loopback, `file://` local), com teto
+  de tamanho/tempo e sem credencial embutida na URL.
+- `orcs reputation status|update|check IP` mostra o estado, renova o cache e consulta um
+  IP. Qualidade da lista é responsabilidade de quem escolheu a fonte: o ORCS não avalia
+  nem endossa feed nenhum.
+
+**`orcs update-check`** é o outro lado da mesma moeda: comando manual que consulta a API
+pública de releases do GitHub e só **informa** se há versão nova, com o link. Não baixa
+nem executa nada, e nada roda sozinho no agente. Auto-atualização do software de verdade
+continua **não implementada de propósito** — sem chave de assinatura de release nem
+assinatura de código, um atualizador automático seria um canal de execução remota. O
+desenho seguro completo e os pré-requisitos estão em
+[docs/auto-atualizacao.md](docs/auto-atualizacao.md).
+
 ## Limitações (leia antes de confiar)
 
 - **Não substitui backup.** O monitor consulta as pastas a cada ciclo do agente: parte dos
@@ -374,6 +420,9 @@ clique: abra o site/app oficial por conta própria.
 - Treinado só no seu próprio "normal"; não vem com dados de ataques reais.
 - O `orcs phishing` é heurística local sob demanda: sem feed externo, erra nos dois
   sentidos e não vigia caixa de entrada nem navegador. Não substitui filtro de e-mail.
+- O feed de reputação (se você ligar) é dado de terceiro: pode estar errado ou
+  envenenado. Por isso ele é sinal fraco corroborável, nunca decisão sozinha — mas um
+  alerta dele, sozinho, também não prova nada sobre aquele IP.
 
 ## Diagnóstico, notificações e manutenção
 
@@ -395,8 +444,8 @@ clique: abra o site/app oficial por conta própria.
 
 - Windows: há validação automatizada do instalador num Windows real do GitHub Actions ([docs/validacao-windows.md](docs/validacao-windows.md)), mas ela não substitui o teste numa máquina física/VM de usuário comum. macOS: isolamento e bloqueio nunca rodaram em máquina real.
 - Sem base de ataques reais para treino/validação e sem teste de intrusão independente.
-- Sem feed de reputação de IPs; sem rotação do log de auditoria.
-- Sem assinatura de código, instalador gráfico nem auto-atualização do próprio software.
+- Sem assinatura de código, instalador gráfico nem auto-atualização do próprio software
+  (só `update-check` manual; desenho seguro em [docs/auto-atualizacao.md](docs/auto-atualizacao.md)).
 - Tráfego cifrado que imita tráfego normal é invisível; root vence tudo.
 
 ## Testes
