@@ -31,7 +31,9 @@ python -m orcs scan                       # varredura única
 python -m orcs status                     # modelo ativo, alertas e ações recentes
 python -m orcs verdict 3 falso_positivo   # ensina que o alerta 3 era normal
 python -m orcs verdict 5 confirmado       # confirma que o alerta 5 era ataque
-python -m orcs allow nome_do_processo     # ignora um processo
+python -m orcs allow nome_do_processo     # ignora pelo nome (fraco: malware renomeado passa)
+python -m orcs allow path:/usr/bin/git    # ignora só esse executável (caminho exato)
+python -m orcs allow sha256:<hash>        # ignora só esse binário (hash do executável)
 python -m orcs suspend 5 | resume 5 | kill 5   # age sobre o processo do alerta 5
 python -m orcs update | rollback          # atualização do modelo / voltar ao anterior
 
@@ -65,11 +67,14 @@ Isolar a rede e agir em processos de outros usuários exige administrador/root.
 
 Vigia as pastas passadas em `--watch` e combina cinco sinais (nenhum sozinho é confiável):
 
-1. **Arquivos-isca**: dois arquivos que ninguém deve tocar são criados em cada pasta
-   (`AAA_orcs_isca_NAO_APAGAR.docx` e `zzz_...xlsx`, primeiro e último na ordem alfabética).
-   Se um mudar, sumir ou for renomeado, o alerta é crítico na hora.
-2. **Mudança em massa** de arquivos numa janela curta.
-3. **Entropia**: arquivos de texto/dados que viraram dados aleatórios (criptografados).
+1. **Arquivos-isca**: dois arquivos com nomes aleatórios por instalação (conteúdo Office
+   válido, no começo e no fim da ordem alfabética) são criados em cada pasta. O hash esperado
+   fica gravado: se um mudar, sumir ou for renomeado — inclusive com o agente desligado — o
+   alerta é crítico na próxima subida, sem re-baseline silencioso.
+2. **Mudança em massa** de arquivos numa janela curta, e acúmulo lento numa janela longa
+   (10 min): criptografar poucos arquivos por vez também soma evidência.
+3. **Entropia**: arquivos de texto/dados que viraram dados aleatórios (criptografados),
+   amostrando início, meio e fim (cabeçalho preservado não esconde o corpo cifrado).
    Formatos naturalmente comprimidos (zip, jpg, mp4, docx...) são ignorados.
 4. **Renomeação típica**: `foto.jpg` → `foto.jpg.locked`, extensões conhecidas de ransomware.
 5. **Bilhete de resgate** (`HOW_TO_DECRYPT_FILES.txt` e parecidos).
@@ -262,14 +267,27 @@ navegador. É um painel local, não um serviço de rede: não o exponha por tún
 
 ## Como a auto-atualização funciona
 
-Depois de alertas, o agente tenta retreinar. O modelo novo só é ativado se:
+Depois de alertas, o agente tenta retreinar. O candidato é treinado no baseline antigo e
+validado no trecho mais recente (split temporal, sem vazamento entre treino e teste), e só
+é ativado se:
 
 1. Falsos positivos no conjunto de teste normal ≤ 3%.
 2. Continua detectando ≥ 90% dos ataques já confirmados.
-3. Não muda bruscamente o comportamento em relação ao modelo atual.
+3. Não muda bruscamente o comportamento em relação ao modelo atual (deriva ≤ 3 pontos
+   percentuais por atualização, com teto acumulado na semana).
+
+O modelo ativado é exatamente o que foi validado (sem retreinar depois da prova). Quando já
+há um modelo ativo, o candidato ainda passa por **quarentena de 24h** (shadow): fica
+gravado e assinado, é revalidado contra os dados do dia seguinte e só então entra. O
+primeiro modelo (sem nenhum ativo) entra direto.
 
 Alertas nunca viram "normal" automaticamente (evita envenenamento do modelo). Só entram no
-baseline: períodos de aprendizado e falsos positivos marcados por você.
+baseline: períodos de aprendizado — excluindo quem disparou regra grave durante o aprendizado
+— e falsos positivos marcados por você.
+
+> **Migração de schema de features (v2):** os valores das features mudaram de escala.
+> Baseline e modelo de versões antigas são recusados/ignorados em vez de pontuar errado em
+> silêncio: após atualizar, rode `learn` de novo para reaprender o normal.
 
 ## Limitações (leia antes de confiar)
 
@@ -317,7 +335,6 @@ baseline: períodos de aprendizado e falsos positivos marcados por você.
 - Windows e macOS: isolamento e bloqueio nunca rodaram em máquinas reais.
 - Sem base de ataques reais para treino/validação e sem teste de intrusão independente.
 - Sem feed de reputação de IPs; sem rotação do log de auditoria.
-- Bloqueios por IP só expiram enquanto o agente está rodando.
 - Sem assinatura de código, instalador gráfico nem auto-atualização do próprio software.
 - Tráfego cifrado que imita tráfego normal é invisível; root vence tudo.
 
