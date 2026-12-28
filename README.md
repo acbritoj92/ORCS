@@ -1,5 +1,7 @@
 # ORCS
 
+[![Testes](https://github.com/acbritoj92/ORCS/actions/workflows/tests.yml/badge.svg)](https://github.com/acbritoj92/ORCS/actions/workflows/tests.yml)
+
 **Agente experimental de detecção comportamental, monitor de ransomware e contenção de rede,
 em Python.** Projeto pessoal, em desenvolvimento ativo.
 
@@ -12,6 +14,20 @@ O que ele **não** é: não é antivírus comercial, não analisa e-mail, links 
 (não é anti-phishing no sentido clássico) e não substitui backup. O caminho testado de
 verdade é o Linux; no Windows e no macOS o isolamento de rede ainda não foi validado em
 máquina real — leia [Limitações](#limitações-leia-antes-de-confiar) antes de confiar.
+
+![Painel do ORCS: veredito, últimas 24 horas, saúde do serviço e alertas](docs/dashboard.png)
+
+*O painel local (somente leitura), com dados fictícios de exemplo: um alerta crítico de
+ransomware, um IP bloqueado e a saúde de cada verificação. Nenhum dado real na imagem.*
+
+![Demonstração simulada: arquivo-isca alterado, alerta crítico e processo suspenso de forma reversível](docs/demo.gif)
+
+*Demonstração simulada em terminal, com dados fictícios: arquivo-isca alterado → alerta
+crítico → processo suspenso (reversível). Os comandos são os reais deste README; sem
+`--auto-respond`, o padrão é só alertar.*
+
+Documentos do projeto: [CHANGELOG](CHANGELOG.md) · [como contribuir](CONTRIBUTING.md) ·
+[ROADMAP](ROADMAP.md)
 
 ## Instalação
 
